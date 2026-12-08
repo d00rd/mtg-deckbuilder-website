@@ -1,0 +1,192 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import net from 'node:net';
+import pg from 'pg';
+
+const connectionString = process.env.PG_TEST_DATABASE_URL;
+
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
+
+test('migrates a legacy schema without losing decks and supports community writes', {
+  skip: !connectionString && 'Set PG_TEST_DATABASE_URL to run PostgreSQL integration tests',
+  timeout: 60000
+}, async () => {
+  const schema = `arcaneforge_test_${randomBytes(8).toString('hex')}`;
+  const freshSchema = `${schema}_fresh`;
+  const local = ['localhost', '127.0.0.1', '::1'].includes(new URL(connectionString).hostname);
+  const client = new pg.Client({
+    connectionString,
+    ssl: local ? false : { rejectUnauthorized: false }
+  });
+  let server;
+  let logs = '';
+  let createdSchema = false;
+  let createdFreshSchema = false;
+  await client.connect();
+  try {
+    await client.query(`CREATE SCHEMA "${schema}"`);
+    createdSchema = true;
+    await client.query(`SET search_path TO "${schema}", public`);
+    await client.query(`
+      CREATE TABLE users (
+        id UUID PRIMARY KEY, provider TEXT NOT NULL CHECK (provider IN ('github', 'google')),
+        provider_id TEXT NOT NULL, email TEXT NOT NULL, display_name TEXT NOT NULL,
+        avatar_url TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE (provider, provider_id)
+      );
+      CREATE TABLE cards (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, data JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE decks (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, format TEXT NOT NULL CHECK (format IN ('commander', 'modern', 'standard')),
+        description TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), user_id UUID REFERENCES users(id)
+      );
+      CREATE TABLE deck_cards (
+        deck_id TEXT NOT NULL REFERENCES decks(id) ON DELETE CASCADE,
+        card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE RESTRICT,
+        zone TEXT NOT NULL CHECK (zone IN ('commander', 'mainboard', 'sideboard')),
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        PRIMARY KEY (deck_id, card_id, zone)
+      );
+      INSERT INTO users (id, provider, provider_id, email, display_name)
+        VALUES ('11111111-1111-4111-8111-111111111111', 'github', 'legacy-user', 'legacy@example.test', 'Legacy User');
+      INSERT INTO cards (id, name, data)
+        VALUES ('old-card', 'Old Card', '{"id":"old-card","name":"Old Card","type_line":"Legendary Creature","cmc":2}');
+      INSERT INTO decks (id, name, format, user_id)
+        VALUES ('old-deck', 'Existing deck', 'commander', '11111111-1111-4111-8111-111111111111');
+      INSERT INTO deck_cards VALUES ('old-deck', 'old-card', 'commander', 1);
+    `);
+
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}`;
+    async function start(activeSchema = schema) {
+      server = spawn(process.execPath, ['server/index.js'], {
+        env: {
+          ...process.env,
+          DATABASE_URL: connectionString,
+          PORT: String(port),
+          PGOPTIONS: `-c search_path=${activeSchema},public`,
+          VERCEL: ''
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      server.stdout.on('data', (data) => { logs += data; });
+      server.stderr.on('data', (data) => { logs += data; });
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (server.exitCode !== null) throw new Error(`Server exited: ${logs}`);
+        try {
+          const response = await fetch(`${base}/api/health`);
+          const health = await response.json();
+          if (health.dbConnected) return;
+        } catch {
+          // Server is still starting.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`PostgreSQL did not become ready: ${logs}`);
+    }
+    async function stop() {
+      if (server && server.exitCode === null) {
+        const exited = new Promise((resolve) => server.once('exit', resolve));
+        server.kill();
+        await exited;
+      }
+      server = null;
+    }
+    async function request(path, options = {}) {
+      const response = await fetch(`${base}${path}`, options);
+      assert.ok(response.ok, `${options.method || 'GET'} ${path}: ${response.status} ${await response.clone().text()}\n${logs}`);
+      return response.status === 204 ? null : response.json();
+    }
+    const json = (body, token) => ({
+      headers: { 'Content-Type': 'application/json', ...(token ? { Cookie: `arcane_session=${token}` } : {}) },
+      body: JSON.stringify(body)
+    });
+    async function createSession(name) {
+      const id = randomUUID();
+      const token = randomBytes(32).toString('hex');
+      await client.query(
+        `INSERT INTO users (id, provider, provider_id, email, display_name) VALUES ($1, 'google', $2, $3, $4)`,
+        [id, id, `${id}@example.test`, name]
+      );
+      await client.query(
+        `INSERT INTO community_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '1 day')`,
+        [createHash('sha256').update(token).digest('hex'), id]
+      );
+      return { token };
+    }
+
+    await start();
+    assert.equal((await fetch(`${base}/api/decks/old-deck`)).status, 404);
+    assert.equal((await client.query("SELECT commander_card_id FROM decks WHERE id = 'old-deck'")).rows[0].commander_card_id, 'old-card');
+
+    await request('/api/decks/new-deck', {
+      method: 'PUT',
+      ...json({ name: 'New deck', format: 'modern', entries: [{ card: { id: 'new-card', name: 'New Card' }, quantity: 1, zone: 'mainboard' }] })
+    });
+    const author = await createSession('Author');
+    const reviewer = await createSession('Reviewer');
+    assert.deepEqual(await request('/api/decks', { headers: { Cookie: `arcane_session=${author.token}` } }), []);
+    await request('/api/decks/author-deck', {
+      method: 'PUT',
+      ...json({ name: 'Author deck', format: 'modern', entries: [{ card: { id: 'old-card', name: 'Old Card' }, quantity: 1, zone: 'mainboard' }] }, author.token)
+    });
+    assert.equal((await request('/api/decks', { headers: { Cookie: `arcane_session=${author.token}` } })).length, 1);
+    assert.equal((await fetch(`${base}/api/decks/author-deck`, { headers: { Cookie: `arcane_session=${reviewer.token}` } })).status, 404);
+    const collision = await fetch(`${base}/api/decks/author-deck`, {
+      method: 'PUT', ...json({ name: 'Other deck', entries: [] }, reviewer.token)
+    });
+    assert.equal(collision.status, 409);
+    const post = await request('/api/community/decks', {
+      method: 'POST', ...json({ sourceDeckId: 'author-deck', title: 'Shared deck', description: 'Description', tags: [] }, author.token)
+    });
+    await request(`/api/community/decks/${post.id}/rating`, { method: 'PUT', ...json({ stars: 4 }, reviewer.token) });
+    await request(`/api/community/decks/${post.id}/comments`, { method: 'POST', ...json({ body: 'Nice deck' }, reviewer.token) });
+    await stop();
+    await start();
+    const published = await request(`/api/community/decks/${post.id}`);
+    assert.equal(published.deck.entries[0].card.id, 'old-card');
+    assert.equal(published.rating.count, 1);
+    assert.equal((await request(`/api/community/decks/${post.id}/comments`)).total, 1);
+    assert.equal((await request('/api/decks/new-deck')).entries[0].card.id, 'new-card');
+    await request('/api/decks/demo/reset', { method: 'POST' });
+    assert.equal((await request('/api/decks/author-deck', { headers: { Cookie: `arcane_session=${author.token}` } })).name, 'Author deck');
+    assert.equal((await client.query("SELECT COUNT(*)::int AS count FROM decks WHERE id = 'old-deck'")).rows[0].count, 1);
+    assert.equal((await client.query("SELECT provider FROM users WHERE provider_id = 'legacy-user'")).rows[0].provider, 'github');
+    await stop();
+
+    await client.query(`CREATE SCHEMA "${freshSchema}"`);
+    createdFreshSchema = true;
+    await start(freshSchema);
+    assert.ok((await request('/api/decks')).length > 0);
+    await client.query(`SET search_path TO "${freshSchema}", public`);
+    const newProfile = await createSession('New profile');
+    await createSession('Another profile');
+    await stop();
+    await start(freshSchema);
+    const profile = await request('/api/community/profile', {
+      headers: { Cookie: `arcane_session=${newProfile.token}` }
+    });
+    assert.equal(profile.user.displayName, 'New profile');
+    await stop();
+  } finally {
+    if (server && server.exitCode === null) {
+      const exited = new Promise((resolve) => server.once('exit', resolve));
+      server.kill();
+      await exited;
+    }
+    if (createdFreshSchema) await client.query(`DROP SCHEMA "${freshSchema}" CASCADE`);
+    if (createdSchema) await client.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await client.end();
+  }
+});

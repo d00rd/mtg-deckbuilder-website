@@ -5,6 +5,9 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import pg from 'pg';
+import { randomUUID } from 'crypto';
+import { initCommunitySchema, registerCommunityRoutes } from './community.js';
+import { createScryfallClient } from './scryfall.js';
 
 const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
@@ -138,17 +141,19 @@ async function initDatabase() {
     `);
 
     await client.query(`
-      UPDATE users SET
-        username = COALESCE(username, 'student_demo'),
-        display_name = COALESCE(display_name, 'Student Deckbuilder'),
-        provider = COALESCE(provider, 'local'),
-        provider_id = COALESCE(provider_id, ''),
-        updated_at = COALESCE(updated_at, NOW())
-      WHERE username IS NULL
-         OR display_name IS NULL
-         OR provider IS NULL
-         OR provider_id IS NULL
-         OR updated_at IS NULL;
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = 'users'::regclass
+            AND conname = 'users_provider_check'
+            AND pg_get_constraintdef(oid) = 'CHECK ((provider = ANY (ARRAY[''github''::text, ''google''::text])))'
+        ) THEN
+          ALTER TABLE users DROP CONSTRAINT users_provider_check;
+          ALTER TABLE users ADD CONSTRAINT users_provider_check
+            CHECK (provider IN ('github', 'google', 'local', 'guest'));
+        END IF;
+      END $$;
     `);
 
     // Table 2: cards (Scryfall Card Cache — Relational Columns + JSONB)
@@ -167,6 +172,22 @@ async function initDatabase() {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+    `);
+
+    // Renaming the legacy primary key also updates its existing foreign keys.
+    await client.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'cards' AND column_name = 'id'
+        ) AND NOT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'cards' AND column_name = 'scryfall_id'
+        ) THEN
+          ALTER TABLE cards RENAME COLUMN id TO scryfall_id;
+        END IF;
+      END $$;
     `);
 
     // Compatibility check: ensure all columns exist if table was previously created
@@ -195,7 +216,6 @@ async function initDatabase() {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `);
-
     // Table 4: deck_cards (Many-to-Many Join Table)
     await client.query(`
       CREATE TABLE IF NOT EXISTS deck_cards (
@@ -207,6 +227,25 @@ async function initDatabase() {
         UNIQUE (deck_id, card_id, zone)
       );
     `);
+    await client.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'decks' AND column_name = 'commander_card_id'
+        ) THEN
+          ALTER TABLE decks ADD COLUMN commander_card_id TEXT
+            REFERENCES cards(scryfall_id) ON DELETE SET NULL;
+          UPDATE decks d SET commander_card_id = dc.card_id
+          FROM (
+            SELECT DISTINCT ON (deck_id) deck_id, card_id
+            FROM deck_cards WHERE zone = 'commander'
+            ORDER BY deck_id, card_id
+          ) dc
+          WHERE d.id = dc.deck_id;
+        END IF;
+      END $$;
+    `);
 
     // Relational Performance Indexes
     await client.query(`
@@ -217,31 +256,37 @@ async function initDatabase() {
       CREATE INDEX IF NOT EXISTS cards_name_idx ON cards(name);
     `);
 
+    // Community tables: published decks, ratings and comments
+    await initCommunitySchema(client);
+
     // Seed default student demo account
     await client.query(`
-      INSERT INTO users (id, username, email, display_name)
-      VALUES ($1, $2, $3, $4)
+      INSERT INTO users (id, username, email, display_name, provider, provider_id)
+      VALUES ($1::uuid, $2, $3, $4, 'local', $1::uuid::text)
       ON CONFLICT (id) DO NOTHING;
     `, [DEMO_USER.id, DEMO_USER.username, DEMO_USER.email, DEMO_USER.display_name]);
 
     await client.query('COMMIT');
-    isDbConnected = true;
-
     // Seed starter decks after the transaction commits so the demo user FK is visible.
     const starterDeckCount = await pool.query(
-      'SELECT COUNT(*)::int AS count FROM decks'
+      'SELECT COUNT(*)::int AS count FROM decks WHERE user_id = $1',
+      [DEMO_USER_ID]
     );
     if (starterDeckCount.rows[0].count === 0) {
       const starterDecks = readDecksFromDisk();
       for (const starterDeck of starterDecks) {
-        await saveDeckToPostgres(starterDeck, DEMO_USER_ID);
+        const existing = await pool.query('SELECT 1 FROM decks WHERE id = $1', [starterDeck.id]);
+        await saveDeckToPostgres(existing.rowCount ? { ...starterDeck, id: `deck-${randomUUID()}` } : starterDeck, DEMO_USER_ID);
       }
     }
 
-    console.log('✅ PostgreSQL Schema initialized on Neon: users, cards, decks, deck_cards ready!');
+    isDbConnected = true;
+    console.log('✅ PostgreSQL Schema initialized: users, cards, decks, deck_cards, published_decks, published_deck_cards, deck_ratings, deck_comments, community_sessions ready!');
   } catch (error) {
     await client.query('ROLLBACK');
+    isDbConnected = false;
     console.error('❌ Database schema initialization error:', error.message);
+    throw error;
   } finally {
     client.release();
   }
@@ -250,7 +295,7 @@ async function initDatabase() {
 // ============================================================================
 // 3. FILE-BASED FALLBACK STORAGE (Used only if DATABASE_URL is not set)
 // ============================================================================
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.DECK_DATA_DIR || path.join(__dirname, 'data');
 const DECKS_FILE = path.join(DATA_DIR, 'decks.json');
 
 if (!fs.existsSync(DATA_DIR)) {
@@ -274,6 +319,24 @@ function readDecksFromDisk() {
 
 function writeDecksToDisk(decks) {
   fs.writeFileSync(DECKS_FILE, JSON.stringify(decks, null, 2));
+}
+
+function userDecksFile(userId) {
+  return path.join(DATA_DIR, 'user-decks', `${userId}.json`);
+}
+
+async function readUserDecks(profile) {
+  if (pool && isDbConnected) return readDecksFromPostgres(profile?.id || DEMO_USER_ID);
+  if (!profile) return readDecksFromDisk();
+  const file = userDecksFile(profile.id);
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf-8')) : [];
+}
+
+function writeUserDecks(profile, decks) {
+  if (!profile) return writeDecksToDisk(decks);
+  const file = userDecksFile(profile.id);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(decks, null, 2));
 }
 
 function ensureFallbackStarterDecks() {
@@ -346,7 +409,7 @@ function normalizeDeck(deck) {
   };
 }
 
-async function readDecksFromPostgres(userId = null) {
+async function readDecksFromPostgres(userId) {
   const { rows } = await pool.query(
     `SELECT
        d.id,
@@ -383,7 +446,7 @@ async function readDecksFromPostgres(userId = null) {
      FROM decks d
      LEFT JOIN deck_cards dc ON dc.deck_id = d.id
      LEFT JOIN cards c ON c.scryfall_id = dc.card_id
-     WHERE ($1::uuid IS NULL OR d.user_id = $1::uuid OR d.user_id IS NULL)
+     WHERE d.user_id = $1::uuid
      GROUP BY d.id
      ORDER BY d.updated_at DESC`,
     [userId]
@@ -452,16 +515,17 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
       : null;
 
     // 3. Upsert deck metadata in `decks`
-    await client.query(
+    const savedDeck = await client.query(
       `INSERT INTO decks (id, user_id, name, format, description, commander_card_id, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, NOW())
        ON CONFLICT (id) DO UPDATE SET
-         user_id = COALESCE(EXCLUDED.user_id, decks.user_id),
          name = EXCLUDED.name,
          format = EXCLUDED.format,
          description = EXCLUDED.description,
          commander_card_id = EXCLUDED.commander_card_id,
-         updated_at = NOW()`,
+         updated_at = NOW()
+       WHERE decks.user_id = EXCLUDED.user_id
+       RETURNING id`,
       [
         normalized.id,
         userId,
@@ -471,6 +535,11 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
         commanderCardId
       ]
     );
+    if (!savedDeck.rowCount) {
+      const error = new Error('Deck ID belongs to another user');
+      error.status = 409;
+      throw error;
+    }
 
     // 4. Overwrite deck_cards entries for this deck
     await client.query('DELETE FROM deck_cards WHERE deck_id = $1', [normalized.id]);
@@ -499,9 +568,9 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
   }
 }
 
-async function deleteDeckFromPostgres(deckId) {
+async function deleteDeckFromPostgres(deckId, userId) {
   // ON DELETE CASCADE automatically removes join rows in deck_cards
-  const result = await pool.query('DELETE FROM decks WHERE id = $1', [deckId]);
+  const result = await pool.query('DELETE FROM decks WHERE id = $1 AND user_id = $2', [deckId, userId]);
   return result.rowCount > 0;
 }
 
@@ -510,6 +579,7 @@ async function deleteDeckFromPostgres(deckId) {
 // ============================================================================
 const searchCache = new Map();
 const CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
+const scryfall = createScryfallClient();
 
 const BASIC_LANDS = new Set([
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
@@ -724,7 +794,7 @@ app.get('/', (_req, res) => {
     database: pool ? 'PostgreSQL (Neon Cloud)' : 'Local File Store',
     endpoints: {
       health: 'GET /api/health',
-      user: 'GET /api/me',
+      community: 'GET /api/community/decks (publish, rate and comment on decks)',
       searchCards: 'GET /api/cards/search?q=sol+ring',
       decks: 'GET /api/decks',
       saveDeck: 'PUT /api/decks/:id or POST /api/decks',
@@ -752,7 +822,10 @@ app.get('/api/health', async (_req, res) => {
           dbConnected: isDbConnected,
           service: 'ArcaneForge MTG Deckbuilder API',
           storageMode: 'PostgreSQL (Neon Serverless Cloud)',
-          tables: ['users', 'cards', 'decks', 'deck_cards'],
+          tables: [
+            'users', 'cards', 'decks', 'deck_cards',
+            'published_decks', 'published_deck_cards', 'deck_ratings', 'deck_comments', 'community_sessions'
+          ],
           savedDecksCount: deckCountRes.rows[0].count,
           cachedCardsCount: cardCountRes.rows[0].count,
           cachedSearchQueries: searchCache.size,
@@ -787,15 +860,6 @@ app.get('/api/health', async (_req, res) => {
   });
 });
 
-// Current user profile endpoint (Provides demo student profile so frontend sync works out-of-the-box)
-app.get('/api/me', (_req, res) => {
-  res.json({ user: DEMO_USER });
-});
-
-app.post('/api/auth/logout', (_req, res) => {
-  res.status(204).end();
-});
-
 // Scryfall Proxy + Read-Through In-Memory Cache
 app.get('/api/cards/search', async (req, res) => {
   const { q = 'f:commander', colors = '', type = '' } = req.query;
@@ -822,12 +886,7 @@ app.get('/api/cards/search', async (req, res) => {
 
   try {
     const url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(scryfallQuery)}&order=edhrec`;
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent': 'ArcaneForge-SchoolProject/1.0',
-        'Accept': 'application/json'
-      }
-    });
+    const response = await scryfall.get(url);
 
     if (!response.ok) {
       if (response.status === 429 && cached) {
@@ -873,14 +932,24 @@ app.get('/api/cards/search', async (req, res) => {
 // 7. DECK CRUD ENDPOINTS (PostgreSQL with disk fallback)
 // ============================================================================
 
+registerCommunityRoutes(app, {
+  getPool: () => pool,
+  isDbReady: () => isDbConnected,
+  dataDir: DATA_DIR,
+  loadSourceDeck: async (deckId, profile) => {
+    const decks = await readUserDecks(profile);
+    const deck = decks.find((item) => item.id === deckId);
+    return deck ? normalizeDeck(deck) : null;
+  },
+  buildValidation,
+  buildAnalytics,
+  buildArenaExport
+});
+
 // GET all decks
-app.get('/api/decks', async (_req, res) => {
+app.get('/api/decks', async (req, res) => {
   try {
-    if (pool && isDbConnected) {
-      const decks = await readDecksFromPostgres();
-      return res.json(decks);
-    }
-    const decks = readDecksFromDisk();
+    const decks = await readUserDecks(req.profile);
     res.json(decks);
   } catch (error) {
     console.error('Failed to get decks:', error);
@@ -891,13 +960,7 @@ app.get('/api/decks', async (_req, res) => {
 // GET single deck by ID
 app.get('/api/decks/:id', async (req, res) => {
   try {
-    if (pool && isDbConnected) {
-      const decks = await readDecksFromPostgres();
-      const deck = decks.find((d) => d.id === req.params.id);
-      if (!deck) return res.status(404).json({ error: 'Deck not found' });
-      return res.json(deck);
-    }
-    const decks = readDecksFromDisk();
+    const decks = await readUserDecks(req.profile);
     const deck = decks.find((d) => d.id === req.params.id);
     if (!deck) return res.status(404).json({ error: 'Deck not found' });
     res.json(deck);
@@ -917,22 +980,22 @@ app.put('/api/decks/:id', async (req, res) => {
 
   try {
     if (pool && isDbConnected) {
-      await saveDeckToPostgres(deck, DEMO_USER_ID);
+      await saveDeckToPostgres(deck, req.profile?.id || DEMO_USER_ID);
       return res.status(204).end();
     }
 
-    const decks = readDecksFromDisk();
+    const decks = await readUserDecks(req.profile);
     const index = decks.findIndex((d) => d.id === deck.id);
     if (index >= 0) {
       decks[index] = deck;
     } else {
       decks.push(deck);
     }
-    writeDecksToDisk(decks);
+    writeUserDecks(req.profile, decks);
     res.status(204).end();
   } catch (error) {
     console.error('Failed to save deck:', error);
-    res.status(500).json({ error: 'Failed to save deck to database' });
+    res.status(error.status || 500).json({ error: error.status === 409 ? error.message : 'Failed to save deck to database' });
   }
 });
 
@@ -956,32 +1019,35 @@ app.post('/api/decks', async (req, res) => {
     }
   }
 
-  const deckToSave = {
-    id: id || `deck-${Date.now()}`,
-    name,
-    format: format || 'commander',
-    description: req.body.description || '',
-    entries: normalizedEntries
-  };
-
   try {
+    if (req.body.decklist !== undefined) {
+      normalizedEntries = (await resolveArenaText(req.body.decklist)).entries;
+    }
+    const deckToSave = {
+      id: id || `deck-${randomUUID()}`,
+      name,
+      format: format || 'commander',
+      description: req.body.description || '',
+      entries: normalizedEntries
+    };
     if (pool && isDbConnected) {
-      const saved = await saveDeckToPostgres(deckToSave, DEMO_USER_ID);
+      const saved = await saveDeckToPostgres(deckToSave, req.profile?.id || DEMO_USER_ID);
       return res.status(201).json(saved);
     }
 
-    const decks = readDecksFromDisk();
+    const decks = await readUserDecks(req.profile);
     const existingIndex = decks.findIndex((d) => d.id === deckToSave.id);
     if (existingIndex >= 0) {
       decks[existingIndex] = deckToSave;
     } else {
       decks.push(deckToSave);
     }
-    writeDecksToDisk(decks);
+    writeUserDecks(req.profile, decks);
     res.status(201).json(deckToSave);
   } catch (error) {
     console.error('Failed to create deck:', error);
-    res.status(500).json({ error: 'Failed to save deck' });
+    const status = error.status === 400 || error.status === 409 || error.status === 429 || error.status === 502 ? error.status : 500;
+    res.status(status).json({ error: status === 500 ? 'Failed to save deck' : error.message });
   }
 });
 
@@ -989,16 +1055,17 @@ app.post('/api/decks', async (req, res) => {
 app.delete('/api/decks/:id', async (req, res) => {
   try {
     if (pool && isDbConnected) {
-      const deleted = await deleteDeckFromPostgres(req.params.id);
+      const deleted = await deleteDeckFromPostgres(req.params.id, req.profile?.id || DEMO_USER_ID);
       if (!deleted) {
         return res.status(404).json({ error: 'Deck not found' });
       }
       return res.json({ deleted: true, id: req.params.id });
     }
 
-    const decks = readDecksFromDisk();
+    const decks = await readUserDecks(req.profile);
     const filtered = decks.filter((d) => d.id !== req.params.id);
-    writeDecksToDisk(filtered);
+    if (filtered.length === decks.length) return res.status(404).json({ error: 'Deck not found' });
+    writeUserDecks(req.profile, filtered);
     res.json({ deleted: true, id: req.params.id });
   } catch (error) {
     console.error('Failed to delete deck:', error);
@@ -1009,9 +1076,7 @@ app.delete('/api/decks/:id', async (req, res) => {
 // Server-owned deck view: validation, analytics, grouping, and export.
 app.get('/api/decks/:id/view', async (req, res) => {
   try {
-    const decks = pool && isDbConnected
-      ? await readDecksFromPostgres(DEMO_USER_ID)
-      : readDecksFromDisk();
+    const decks = await readUserDecks(req.profile);
     const deck = decks.find((item) => item.id === req.params.id);
     if (!deck) return res.status(404).json({ error: 'Deck not found' });
 
@@ -1028,20 +1093,13 @@ app.get('/api/decks/:id/view', async (req, res) => {
 });
 
 async function resolveScryfallCard(name) {
-  const response = await fetch(
-    `https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(name)}`,
-    { headers: { 'User-Agent': 'ArcaneForge-SchoolProject/1.0', Accept: 'application/json' } }
-  );
-  if (!response.ok) return null;
-  return response.json();
+  return scryfall.named(name);
 }
 
 // Server-owned deck mutations.
 app.patch('/api/decks/:id', async (req, res) => {
   try {
-    const allDecks = pool && isDbConnected
-      ? await readDecksFromPostgres(DEMO_USER_ID)
-      : readDecksFromDisk();
+    const allDecks = await readUserDecks(req.profile);
     const deck = allDecks.find((item) => item.id === req.params.id);
     if (!deck) return res.status(404).json({ error: 'Deck not found' });
 
@@ -1104,11 +1162,11 @@ app.patch('/api/decks/:id', async (req, res) => {
       return res.status(400).json({ error: 'Unknown deck action' });
     }
 
-    if (pool && isDbConnected) await saveDeckToPostgres(deck, DEMO_USER_ID);
+    if (pool && isDbConnected) await saveDeckToPostgres(deck, req.profile?.id || DEMO_USER_ID);
     else {
       const index = allDecks.findIndex((item) => item.id === deck.id);
       allDecks[index] = deck;
-      writeDecksToDisk(allDecks);
+      writeUserDecks(req.profile, allDecks);
     }
 
     return res.json({
@@ -1119,34 +1177,72 @@ app.patch('/api/decks/:id', async (req, res) => {
     });
   } catch (error) {
     console.error('Failed to mutate deck:', error);
-    res.status(500).json({ error: 'Failed to mutate deck' });
+    const status = error.status === 400 || error.status === 429 || error.status === 502 ? error.status : 500;
+    res.status(status).json({ error: status === 500 ? 'Failed to mutate deck' : error.message });
   }
 });
 
-async function resolveArenaText(text) {
+function parseArenaText(text) {
+  if (typeof text !== 'string' || !text.trim()) {
+    const error = new Error('Enter a decklist to import.');
+    error.status = 400;
+    throw error;
+  }
   const entries = [];
   let zone = 'mainboard';
-  for (const rawLine of String(text).split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
-    const lower = rawLine.toLowerCase();
-    if (/^commander:?$/.test(lower) || /^command zone:?$/.test(lower)) {
-      zone = 'commander';
-      continue;
-    }
-    if (/^sideboard:?$/.test(lower)) {
-      zone = 'sideboard';
-      continue;
-    }
-    if (/^deck:?$/.test(lower) || /^mainboard:?$/.test(lower)) {
-      zone = 'mainboard';
+  const lines = text.split(/\r?\n/);
+  for (const [index, rawLine] of lines.entries()) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const header = line.match(/^(commander|command zone|deck|mainboard|sideboard|creatures?|planeswalkers?|lands?|instants?|sorceries|artifacts?|enchantments?|battles?|spells?|other)(?:\s*\(\d+\))?:?$/i);
+    if (header) {
+      const section = header[1].toLowerCase();
+      if (section === 'commander' || section === 'command zone') zone = 'commander';
+      else if (section === 'deck' || section === 'mainboard') zone = 'mainboard';
+      else if (section === 'sideboard') zone = 'sideboard';
+      else if (zone === 'commander') zone = 'mainboard';
       continue;
     }
 
-    const match = rawLine.match(/^(\d+)x?\s+([^(]+?)(?:\s+\([A-Z0-9]+\)\s*\d*)?$/i);
-    if (!match) continue;
-    const quantity = parseInt(match[1], 10);
-    const name = match[2].trim();
+    const sideboardLine = /^SB:\s*/i.test(line);
+    const cardLine = line.replace(/^SB:\s*/i, '');
+    const match = cardLine.match(/^(\d+)(?:\s*x\s+|\s+|(?=[^\d\s]))(.+?)$/i);
+    const quantity = match && Number(match[1]);
+    const name = match?.[2].replace(/\s+\([a-z0-9]+\)\s+[a-z0-9-]+$/i, '').trim();
+    if (!match || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 2147483647 || !name) {
+      const error = new Error(`Invalid decklist line ${index + 1}: ${line}`);
+      error.status = 400;
+      throw error;
+    }
+    entries.push({ name, quantity, zone: sideboardLine ? 'sideboard' : zone, line: index + 1 });
+  }
+  if (!entries.length) {
+    const error = new Error('The decklist contains no cards.');
+    error.status = 400;
+    throw error;
+  }
+  return entries;
+}
+
+async function resolveArenaText(text) {
+  const entries = [];
+  for (const { name, quantity, zone, line } of parseArenaText(text)) {
     const card = await resolveScryfallCard(name);
-    if (card) entries.push({ card, quantity, zone });
+    if (!card) {
+      const error = new Error(`Card not found on line ${line}: ${name}`);
+      error.status = 400;
+      throw error;
+    }
+    const existing = entries.find((entry) => entry.card.id === card.id && entry.zone === zone);
+    if (existing) {
+      if (existing.quantity + quantity > 2147483647) {
+        const error = new Error(`Quantity too large on line ${line}: ${name}`);
+        error.status = 400;
+        throw error;
+      }
+      existing.quantity += quantity;
+    }
+    else entries.push({ card, quantity, zone });
   }
   return { entries };
 }
@@ -1158,9 +1254,7 @@ app.post('/api/decks/:id/playtest/opening-hand', (req, res) => {
 
 app.post('/api/decks/:id/playtest', async (req, res) => {
   try {
-    const decks = pool && isDbConnected
-      ? await readDecksFromPostgres(DEMO_USER_ID)
-      : readDecksFromDisk();
+    const decks = await readUserDecks(req.profile);
     const deck = decks.find((item) => item.id === req.params.id);
     if (!deck) return res.status(404).json({ error: 'Deck not found' });
 
@@ -1195,17 +1289,20 @@ app.get('/api/cards/named', async (req, res) => {
     if (!card) return res.status(404).json({ error: 'Card not found' });
     res.json(card);
   } catch (error) {
+    if (error.status === 429) return res.status(429).json({ error: 'Scryfall is temporarily rate-limited. Please try again.' });
     res.status(500).json({ error: 'Failed to resolve card', details: error.message });
   }
 });
 
 app.post('/api/decks/demo/reset', async (req, res) => {
   try {
+    if (req.profile) return res.status(403).json({ error: 'Demo decks are only available to guests.' });
     const starterDecks = readDecksFromDisk();
     if (pool && isDbConnected) {
-      await pool.query('DELETE FROM decks');
+      await pool.query('DELETE FROM decks WHERE user_id = $1', [DEMO_USER_ID]);
       for (const deck of starterDecks) {
-        await saveDeckToPostgres(deck, DEMO_USER_ID);
+        const existing = await pool.query('SELECT 1 FROM decks WHERE id = $1', [deck.id]);
+        await saveDeckToPostgres(existing.rowCount ? { ...deck, id: `deck-${randomUUID()}` } : deck, DEMO_USER_ID);
       }
     } else {
       writeDecksToDisk(starterDecks);
@@ -1314,40 +1411,14 @@ app.post('/api/decks/validate', (req, res) => {
 // 9. MTG ARENA TEXT PARSER ENDPOINT
 // ============================================================================
 app.post('/api/decks/parse', (req, res) => {
-  const { text = '' } = req.body;
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-
-  let currentZone = 'mainboard';
-  const parsedEntries = [];
-
-  for (const line of lines) {
-    if (/^(commander|command zone):?$/i.test(line)) {
-      currentZone = 'commander';
-      continue;
-    }
-    if (/^(sideboard):?$/i.test(line)) {
-      currentZone = 'sideboard';
-      continue;
-    }
-    if (/^(deck|mainboard):?$/i.test(line)) {
-      currentZone = 'mainboard';
-      continue;
-    }
-
-    const match = line.match(/^(\d+)x?\s+([^(\n\r]+?)(?:\s+\([A-Z0-9]+\)\s*\d*)?$/i);
-    if (match) {
-      parsedEntries.push({
-        quantity: parseInt(match[1], 10),
-        name: match[2].trim(),
-        zone: currentZone
-      });
-    }
+  try {
+    const entries = parseArenaText(req.body.text).map(({ name, quantity, zone }) => ({ name, quantity, zone }));
+    res.json({ count: entries.length, entries });
+  } catch (error) {
+    if (error.status === 400) return res.status(400).json({ error: error.message });
+    console.error('Failed to parse decklist:', error);
+    res.status(500).json({ error: 'Failed to parse decklist' });
   }
-
-  res.json({
-    count: parsedEntries.length,
-    entries: parsedEntries
-  });
 });
 
 // ============================================================================
@@ -1363,7 +1434,7 @@ if (!process.env.VERCEL) {
     if (pool) {
       console.log('⚡ Connecting to Neon PostgreSQL...');
       try {
-        await initDatabase();
+        await ensureDbReady();
       } catch (err) {
         console.error('❌ Failed to initialize Neon PostgreSQL on startup:', err.message);
       }

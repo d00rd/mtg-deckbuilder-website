@@ -3,8 +3,18 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
 
-createRoot(document.getElementById('root')).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+function renderApp() {
+  createRoot(document.getElementById('root')).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  )
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/card-image-cache-sw.js').catch((error) => {
+    console.error('Failed to enable card image caching:', error)
+  })
+}
+
+renderApp()

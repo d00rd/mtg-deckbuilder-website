@@ -1,6 +1,19 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { apiUrl } from './api';
+import { ManaCostBadges, getPrimaryCategory } from './cardUtils.jsx';
+import cardImageFallback from './assets/card-image-fallback.svg';
 import {
+  CommunityPage,
+  SignInModal,
+  PostDeckModal,
+  communityFetch,
+  parseRoute
+} from './Community.jsx';
+
+import {
+  Users,
+  Share2,
+  Hammer,
   Search,
   Plus,
   Minus,
@@ -84,8 +97,7 @@ const BASIC_LAND_NAMES = new Set([
   'Snow-Covered Mountain', 'Snow-Covered Forest'
 ]);
 
-const FALLBACK_CARD_IMAGE =
-  'https://cards.scryfall.io/large/front/0/c/0c082aa8-bf7f-47f2-baf8-43ad253fd7d7.jpg';
+const FALLBACK_CARD_IMAGE = cardImageFallback;
 
 // Helper to extract front/back image URIs safely from Scryfall card objects
 function getCardImage(card, faceIndex = 0) {
@@ -108,62 +120,6 @@ function isDoubleFaced(card) {
     card.card_faces.length > 1 &&
     card.card_faces[0]?.image_uris &&
     card.card_faces[1]?.image_uris
-  );
-}
-
-// Categorize a card into primary deckbuilding group
-function getPrimaryCategory(typeLine = '') {
-  const lower = typeLine.toLowerCase();
-  if (lower.includes('land')) return 'Lands';
-  if (lower.includes('creature')) return 'Creatures';
-  if (lower.includes('planeswalker')) return 'Planeswalkers';
-  if (lower.includes('instant') || lower.includes('sorcery')) return 'Instants & Sorceries';
-  if (lower.includes('artifact') || lower.includes('enchantment') || lower.includes('battle')) return 'Artifacts & Enchantments';
-  return 'Other Spells';
-}
-
-// Parse Scryfall mana cost string like "{2}{U}{U}{R}" into crisp visual badges
-function ManaCostBadges({ manaCost, size = 'sm' }) {
-  if (!manaCost) return null;
-  // Handle split/double-faced mana costs like "{1}{U} // {2}{R}"
-  const parts = manaCost.split('//');
-  const sizeClasses = size === 'sm'
-    ? 'w-4 h-4 text-[10px]'
-    : 'w-5 h-5 text-xs';
-
-  const renderSymbols = (str, groupIdx) => {
-    const matches = str.match(/\{([^}]+)\}/g) || [];
-    return matches.map((raw, idx) => {
-      const symbol = raw.replace(/[{}]/g, '');
-      let styleClass = 'bg-slate-300 text-slate-900 border-slate-400';
-      if (symbol === 'W') styleClass = 'bg-amber-100 text-amber-950 border-amber-300';
-      else if (symbol === 'U') styleClass = 'bg-sky-500 text-white border-sky-300';
-      else if (symbol === 'B') styleClass = 'bg-zinc-800 text-zinc-100 border-zinc-500';
-      else if (symbol === 'R') styleClass = 'bg-rose-600 text-white border-rose-400';
-      else if (symbol === 'G') styleClass = 'bg-emerald-600 text-white border-emerald-400';
-      else if (symbol.includes('/')) styleClass = 'bg-gradient-to-br from-amber-300 to-sky-500 text-slate-950 border-white/50';
-
-      return (
-        <span
-          key={`${groupIdx}-${idx}`}
-          className={`inline-flex items-center justify-center rounded-full font-bold border shadow-sm leading-none select-none ${sizeClasses} ${styleClass}`}
-          title={`Mana symbol ${raw}`}
-        >
-          {symbol}
-        </span>
-      );
-    });
-  };
-
-  return (
-    <div className="inline-flex items-center gap-0.5 flex-wrap">
-      {parts.map((part, idx) => (
-        <React.Fragment key={idx}>
-          {idx > 0 && <span className="text-slate-500 text-xs mx-0.5">//</span>}
-          {renderSymbols(part, idx)}
-        </React.Fragment>
-      ))}
-    </div>
   );
 }
 
@@ -409,7 +365,7 @@ const PRELOADED_CARDS = [
     legalities: { commander: 'legal', modern: 'not_legal', standard: 'not_legal' },
     prices: { eur: '1.30', usd: '1.50' },
     image_uris: {
-      normal: 'https://cards.scryfall.io/normal/front/6/c/6c5c9437-3d99-4a7c-8255-9acdcb11975c.jpg'
+      normal: 'https://cards.scryfall.io/normal/front/f/c/fc817e07-c1f3-469f-9cf7-0945dea7400f.jpg?1793021181'
     }
   },
   {
@@ -743,17 +699,70 @@ const INITIAL_DECKS = [
 export default function App() {
   // --- Persistent Decks State ---
   const [decks, setDecks] = useState([]);
-  const [persistenceReady, setPersistenceReady] = useState(false);
-  const [user, setUser] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
 
   const [activeDeckId, setActiveDeckId] = useState('');
   const [serverDeckView, setServerDeckView] = useState(null);
+  const [decksLoading, setDecksLoading] = useState(true);
+  const [toast, setToast] = useState(null);
+
+  // --- Routing (hash based so links are shareable and back/forward work) ---
+  const [route, setRoute] = useState(() => parseRoute(window.location.hash));
+  useEffect(() => {
+    const onHashChange = () => {
+      setRoute(parseRoute(window.location.hash));
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+  const inCommunity = route.view !== 'builder';
+
+  // --- Community identity & dialogs ---
+  const [profile, setProfile] = useState(null);
+  const [profileReady, setProfileReady] = useState(false);
+  const profileRef = useRef(profile);
+  const deckFetch = useCallback(async (path, options = {}) => {
+    const response = await fetch(apiUrl(path), {
+      ...options,
+      credentials: 'include',
+      headers: {
+        ...options.headers,
+        ...(profileRef.current ? { 'X-Deck-Authenticated': '1' } : {})
+      }
+    });
+    if (response.status === 401 && profileRef.current) {
+      window.dispatchEvent(new Event('arcane-profile-expired'));
+    }
+    return response;
+  }, []);
+  const [nameDialog, setNameDialog] = useState(false);
+  const [postDialog, setPostDialog] = useState(null);
+  const [communityVersion, setCommunityVersion] = useState(0);
 
   useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
+
+  const ensureProfile = useCallback(
+    () => {
+      if (profileRef.current) return Promise.resolve(profileRef.current);
+      setNameDialog(true);
+      return Promise.resolve(null);
+    },
+    []
+  );
+
+  const openPostDialog = async (editing = null) => {
+    if (!profileReady) return;
+    const current = await ensureProfile();
+    if (current) setPostDialog({ editing });
+  };
+
+  useEffect(() => {
+    setServerDeckView(null);
     if (!activeDeckId) return;
     let cancelled = false;
-    fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeckId)}/view`))
+    deckFetch(`/api/decks/${encodeURIComponent(activeDeckId)}/view`)
       .then((response) => response.ok ? response.json() : null)
       .then((view) => {
         if (!view || cancelled) return;
@@ -766,63 +775,48 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeDeckId]);
+  }, [activeDeckId, profile?.id, deckFetch]);
 
   useEffect(() => {
+    if (!profileReady) return;
     let cancelled = false;
+    setDecks([]);
+    setActiveDeckId('');
+    setServerDeckView(null);
+    setDecksLoading(true);
 
-    fetch(apiUrl('/api/me'))
+    deckFetch('/api/decks')
       .then((response) => {
-        if (!response.ok) throw new Error(`Auth API returned ${response.status}`);
+        if (!response.ok) throw new Error(`Deck API returned ${response.status}`);
         return response.json();
       })
-      .then(({ user: currentUser }) => {
+      .then((serverDecks) => {
         if (cancelled) return;
-        setUser(currentUser);
-        if (!currentUser) return;
-
-        return fetch(apiUrl('/api/decks'))
-          .then((response) => {
-            if (!response.ok) throw new Error(`Deck API returned ${response.status}`);
-            return response.json();
-          })
-          .then((serverDecks) => {
-            if (cancelled) return;
-            if (Array.isArray(serverDecks) && serverDecks.length > 0) {
-              setDecks(serverDecks);
-              setActiveDeckId((currentId) =>
-                serverDecks.some((deck) => deck.id === currentId)
-                  ? currentId
-                  : serverDecks[0].id
-              );
-            }
-          });
+        if (!Array.isArray(serverDecks)) throw new Error('Invalid deck list');
+        setDecks(serverDecks);
+        setActiveDeckId(serverDecks[0]?.id || '');
       })
       .catch((error) => {
         if (!cancelled) {
-          console.warn('Authentication API unavailable; using local browser storage:', error);
+          console.warn('Deck API unavailable:', error);
+          setToast({ message: 'Could not load decks. Please try again.', type: 'warn' });
         }
       })
-      .finally(() => {
-        if (!cancelled) {
-          setAuthLoading(false);
-          setPersistenceReady(true);
-        }
-      });
+      .finally(() => { if (!cancelled) setDecksLoading(false); });
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [profileReady, profile?.id, deckFetch]);
 
   const activeDeck = useMemo(
     () => decks.find((d) => d.id === activeDeckId) || decks[0] || {
       id: '',
-      name: 'Loading deck...',
+      name: decksLoading ? 'Loading decks...' : 'No decks yet',
       format: 'commander',
       entries: []
     },
-    [decks, activeDeckId]
+    [decks, activeDeckId, decksLoading]
   );
 
   const [fanIndex, setFanIndex] = useState(0);
@@ -906,7 +900,55 @@ export default function App() {
   // --- Inspector & Workspace UI State ---
   const [inspectedCard, setInspectedCard] = useState(null);
   const [rightTab, setRightTab] = useState('analytics'); // 'analytics' | 'rules' | 'inspector'
-  const [toast, setToast] = useState(null);
+
+  useEffect(() => {
+    try {
+      localStorage.removeItem('arcaneforge.community.profile');
+    } catch (error) {
+      console.warn('Could not remove the old guest profile:', error);
+    }
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('signin') === 'cancelled') {
+      setToast({ message: 'Google sign-in was cancelled.', type: 'warn' });
+      url.searchParams.delete('signin');
+      window.history.replaceState(null, '', url.href);
+    }
+    const onExpired = () => {
+      profileRef.current = null;
+      setDecks([]);
+      setActiveDeckId('');
+      setServerDeckView(null);
+      setDecksLoading(true);
+      setProfile(null);
+      setToast({ message: 'Your session expired. Sign in with Google to continue.', type: 'warn' });
+    };
+    window.addEventListener('arcane-profile-expired', onExpired);
+    const controller = new AbortController();
+    communityFetch('/api/community/profile', { signal: controller.signal })
+      .then(({ user }) => { profileRef.current = user; setProfile(user); })
+      .catch((error) => {
+        if (!controller.signal.aborted) setToast({ message: `Could not check sign-in: ${error.message}`, type: 'warn' });
+      })
+      .finally(() => { if (!controller.signal.aborted) setProfileReady(true); });
+    return () => {
+      controller.abort();
+      window.removeEventListener('arcane-profile-expired', onExpired);
+    };
+  }, []);
+
+  const signOut = async () => {
+    try {
+      await communityFetch('/api/community/auth/logout', { method: 'POST', profile });
+      profileRef.current = null;
+      setDecks([]);
+      setActiveDeckId('');
+      setServerDeckView(null);
+      setDecksLoading(true);
+      setProfile(null);
+    } catch (error) {
+      setToast({ message: `Could not sign out: ${error.message}`, type: 'warn' });
+    }
+  };
 
   // --- Modals State ---
   const [showPlaytestModal, setShowPlaytestModal] = useState(false);
@@ -924,6 +966,7 @@ export default function App() {
 
   // --- Import/Export State ---
   const [importText, setImportText] = useState('');
+  const [importError, setImportError] = useState('');
   const [copiedExport, setCopiedExport] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
 
@@ -1046,7 +1089,7 @@ export default function App() {
     (card, zone = 'mainboard') => {
       setInspectedCard(card);
       setShowInspector(true);
-      fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeck.id)}`), {
+      deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'add-card', card, zone })
@@ -1066,12 +1109,12 @@ export default function App() {
           : `Added 1x ${card.name} to ${zone === 'sideboard' ? 'Sideboard' : 'Mainboard'}`
       );
     },
-    [activeDeck.id, triggerToast]
+    [activeDeck.id, triggerToast, deckFetch]
   );
 
   const changeCardQuantity = useCallback(
     (cardName, zone, delta) => {
-      fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeck.id)}`), {
+      deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'change-quantity', cardName, zone, delta })
@@ -1085,12 +1128,12 @@ export default function App() {
           );
         });
     },
-    [activeDeck.id]
+    [activeDeck.id, deckFetch]
   );
 
   const moveCardZone = useCallback(
     (card, fromZone, toZone) => {
-      fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeck.id)}`), {
+      deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'move-card', cardName: card.name, fromZone, toZone })
@@ -1105,11 +1148,11 @@ export default function App() {
         });
       triggerToast(`Moved ${card.name} to ${toZone}`);
     },
-    [activeDeck.id, triggerToast]
+    [activeDeck.id, triggerToast, deckFetch]
   );
 
   const handleFormatChange = (newFormat) => {
-    fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeck.id)}`), {
+    deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'set-format', format: newFormat })
@@ -1127,7 +1170,8 @@ export default function App() {
 
   const handleCreateDeck = (e) => {
     e.preventDefault();
-    fetch(apiUrl('/api/decks'), {
+    const ownerId = profileRef.current?.id;
+    deckFetch('/api/decks', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1136,19 +1180,26 @@ export default function App() {
         entries: []
       })
     })
-      .then((response) => response.ok ? response.json() : null)
+      .then((response) => {
+        if (!response.ok) throw new Error(`Deck API returned ${response.status}`);
+        return response.json();
+      })
       .then((created) => {
-        if (!created) return;
+        if (profileRef.current?.id !== ownerId) return;
         setDecks((current) => [...current, created]);
         setActiveDeckId(created.id);
         setNewDeckName('');
         setShowNewDeckModal(false);
         triggerToast(`Created new ${created.format.toUpperCase()} deck "${created.name}"`);
+      })
+      .catch((error) => {
+        console.warn('Could not create deck:', error);
+        triggerToast('Could not create deck. Please try again.', 'warn');
       });
   };
 
   const handleResetDemoDecks = () => {
-    fetch(apiUrl('/api/decks/demo/reset'), { method: 'POST' })
+    deckFetch('/api/decks/demo/reset', { method: 'POST' })
       .then((response) => response.ok ? response.json() : null)
       .then((result) => {
         if (!result) return;
@@ -1218,7 +1269,7 @@ export default function App() {
   // --- Opening Hand Playtest Simulator Functions ---
   const startNewOpeningHand = useCallback(
     async (mulligans = 0) => {
-      const response = await fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeck.id)}/playtest`), {
+      const response = await deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}/playtest`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mulligans })
@@ -1229,7 +1280,7 @@ export default function App() {
       setPlaytestLibrary(result.library);
       setMulliganCount(result.mulliganCount);
     },
-    [activeDeck.entries]
+    [activeDeck.id, deckFetch]
   );
 
   const drawOnePlaytestCard = () => {
@@ -1242,33 +1293,48 @@ export default function App() {
   // --- MTG Arena Text Export & Import ---
   const exportedArenaText = serverDeckView?.arenaExport || '';
 
-  const handleCopyExport = () => {
-    navigator.clipboard.writeText(exportedArenaText);
-    setCopiedExport(true);
-    setTimeout(() => setCopiedExport(false), 2000);
-    triggerToast('Decklist copied to clipboard in MTG Arena format!');
+  const handleCopyExport = async () => {
+    try {
+      await navigator.clipboard.writeText(exportedArenaText);
+      setCopiedExport(true);
+      setTimeout(() => setCopiedExport(false), 2000);
+      triggerToast('Decklist copied to clipboard in MTG Arena format!');
+    } catch (error) {
+      console.warn('Could not copy decklist:', error);
+      triggerToast('Could not copy the decklist. Select and copy the text instead.', 'warn');
+    }
   };
 
   const handleImportDeckText = async () => {
-    if (!importText.trim()) return;
+    if (!newDeckName.trim()) {
+      setImportError('Enter a deck name in the New Deck view first.');
+      return;
+    }
+    if (!importText.trim()) {
+      setImportError('Enter a decklist to import.');
+      return;
+    }
+    const ownerId = profileRef.current?.id;
+    setImportError('');
     setIsImporting(true);
     try {
-      const response = await fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeck.id)}`), {
-        method: 'PATCH',
+      const response = await deckFetch('/api/decks', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'import-arena', text: importText })
+        body: JSON.stringify({ name: newDeckName.trim(), format: newDeckFormat, decklist: importText })
       });
-      if (!response.ok) throw new Error('Import failed');
-      const view = await response.json();
-      setServerDeckView(view);
-      setDecks((current) =>
-        current.map((deck) => deck.id === view.deck.id ? view.deck : deck)
-      );
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Import failed');
+      if (profileRef.current?.id !== ownerId) return;
+      setDecks((current) => [...current, result]);
+      setActiveDeckId(result.id);
       setShowImportExportModal(false);
+      setShowNewDeckModal(false);
+      setNewDeckName('');
       setImportText('');
-      triggerToast(`Imported deck text into ${activeDeck.name}!`);
-    } catch {
-      triggerToast('Could not import the deck text.', 'warn');
+      triggerToast(`Imported deck "${result.name}"!`);
+    } catch (error) {
+      setImportError(error.message || 'Could not import the deck text.');
     } finally {
       setIsImporting(false);
     }
@@ -1294,20 +1360,45 @@ export default function App() {
       {/* ================================================================== */}
       {/* TOP NAVIGATION BAR                                                 */}
       {/* ================================================================== */}
-      <header className="app-header sticky top-0 z-30 px-4 py-2.5">
-        <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3 min-w-0">
-          {/* Minimal brand */}
-          <div className="flex items-center gap-3">
-            <div className="brand-mark w-9 h-9 rounded-full flex items-center justify-center">
-              <Sparkles className="w-4 h-4" />
-            </div>
-            <h1 className="brand-name text-base font-bold tracking-tight">
-              ArcaneForge
-            </h1>
+      <header className="app-header sticky top-0 z-[45] px-4 py-2.5">
+        <div className="app-header-inner max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3 min-w-0">
+          {/* Minimal brand + primary navigation */}
+          <div className="app-header-brand flex items-center gap-3 min-w-0">
+            <a href="#/" className="flex items-center gap-3" aria-label="ArcaneForge home">
+              <div className="brand-mark w-9 h-9 rounded-full flex items-center justify-center">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <h1 className="brand-name text-base font-bold tracking-tight">
+                ArcaneForge
+              </h1>
+            </a>
+            <nav className="flex items-center gap-1.5 ml-1 sm:ml-3" aria-label="Primary">
+              <a
+                href="#/"
+                className={`app-icon-button ${!inCommunity ? 'is-active' : ''}`}
+                aria-label="Builder"
+                aria-current={!inCommunity ? 'page' : undefined}
+              >
+                <Hammer className="w-4 h-4" />
+                <span className="hidden sm:inline">Builder</span>
+              </a>
+              <a
+                href="#/community"
+                className={`app-icon-button ${inCommunity ? 'is-active' : ''}`}
+                aria-label="Community"
+                aria-current={inCommunity ? 'page' : undefined}
+              >
+                <Users className="w-4 h-4" />
+                <span className="hidden sm:inline">Community</span>
+              </a>
+            </nav>
           </div>
 
           {/* Deck actions */}
-          <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
+          <div
+            className="app-header-actions flex flex-wrap items-center justify-end gap-2 min-w-0"
+            style={inCommunity ? { display: 'none' } : undefined}
+          >
             <button
               onClick={() => setShowCardBrowser((current) => !current)}
               className={`app-icon-button ${showCardBrowser ? 'is-active' : ''}`}
@@ -1331,6 +1422,7 @@ export default function App() {
                 className="bg-transparent text-sm font-semibold pr-5 py-1.5 focus:outline-none cursor-pointer max-w-[16rem] truncate"
                 aria-label="Select Active Deck"
               >
+                {decks.length === 0 && <option value="">{decksLoading ? 'Loading decks...' : 'No decks yet'}</option>}
                 {decks.map((d) => (
                   <option key={d.id} value={d.id} className="bg-slate-900 text-slate-100">
                     {d.name}
@@ -1341,6 +1433,7 @@ export default function App() {
 
             <button
               onClick={() => setShowNewDeckModal(true)}
+              disabled={!profileReady || decksLoading}
               className="app-icon-button"
               title="New Deck"
             >
@@ -1348,74 +1441,27 @@ export default function App() {
               <span className="hidden md:inline">New</span>
             </button>
 
-            <button
-              onClick={() => {
-                startNewOpeningHand(0);
-                setShowPlaytestModal(true);
-              }}
-              className="app-icon-button"
-              title="Test Hand"
-            >
-              <Shuffle className="w-4 h-4" />
-              <span className="hidden md:inline">Test</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowSeparatedStacks((current) => !current)}
-              className={`app-icon-button ${showSeparatedStacks ? 'is-active' : ''}`}
-              title={showSeparatedStacks ? 'Show one card stack' : 'Arrange cards by type'}
-              aria-pressed={showSeparatedStacks}
-            >
-              <LayoutGrid className="w-4 h-4" />
-              <span className="hidden md:inline">
-                {showSeparatedStacks ? 'Single stack' : 'Stacks'}
-              </span>
-            </button>
-
-            <button
-              onClick={() => setShowImportExportModal(true)}
-              className="app-icon-button"
-              title="Import / Export"
-            >
-              <ArrowRightLeft className="w-4 h-4" />
-            </button>
-
-            {authLoading ? null : user ? (
-              <div className="inline-flex items-center gap-2">
-                {user.avatar_url && (
-                  <img src={user.avatar_url} alt="" className="w-7 h-7 rounded-full" />
-                )}
-                <button
-                  onClick={async () => {
-                    await fetch(apiUrl('/api/auth/logout'), { method: 'POST' });
-                    setUser(null);
-                    setPersistenceReady(false);
-                    triggerToast('Signed out.');
-                  }}
-                  className="app-icon-button"
-                  title="Sign out"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            ) : (
-              <div className="inline-flex items-center gap-1">
-                <a
-                  href={apiUrl('/api/auth/github')}
-                  className="inline-flex items-center justify-center px-2.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700"
-                >
-                  GitHub
-                </a>
-                <a
-                  href={apiUrl('/api/auth/google')}
-                  className="inline-flex items-center justify-center px-2.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap bg-amber-500 hover:bg-amber-400 text-slate-950"
-                >
-                  Google
-                </a>
-              </div>
-            )}
           </div>
+
+          {/* Google account */}
+            <div className="app-header-account flex flex-wrap items-center justify-end gap-2 min-w-0">
+              {profile && (
+                <span
+                  className="cm-profile-chip"
+                  title="Your Google account name"
+                >
+                  <span className="cm-avatar" aria-hidden="true">
+                    {profile.displayName.slice(0, 1).toUpperCase()}
+                  </span>
+                  <span className="truncate max-w-[9rem]">{profile.displayName}</span>
+                </span>
+              )}
+              {profile ? (
+                <button type="button" className="app-icon-button" onClick={signOut}>Sign out</button>
+              ) : (
+                <button type="button" className="app-icon-button" disabled={!profileReady} onClick={() => setNameDialog(true)}>Sign in</button>
+              )}
+            </div>
         </div>
       </header>
 
@@ -1448,9 +1494,15 @@ export default function App() {
         className="game-workspace flex-1 w-full mx-auto p-4 min-w-0"
         style={{
           '--left-panel-width': `${showCardBrowser ? panelWidths.left : 0}px`,
-          '--right-panel-width': `${showInspector ? panelWidths.right : 0}px`
+          '--right-panel-width': `${showInspector ? panelWidths.right : 0}px`,
+          ...(inCommunity ? { display: 'none' } : {})
         }}
       >
+        {!activeDeck.id ? (
+          <div className="game-table p-4 text-slate-300">
+            {decksLoading ? 'Loading decks...' : 'No decks yet. Create a new deck to get started.'}
+          </div>
+        ) : (<>
         {/* ---------------------------------------------------------------- */}
         {/* LEFT COLUMN (3 cols): LIVE SCRYFALL CARD SEARCH & FILTERS        */}
         {/* ---------------------------------------------------------------- */}
@@ -1471,7 +1523,7 @@ export default function App() {
             }}
             aria-label="Resize card browser"
           />
-          <div className="p-3.5 border-b border-slate-800 space-y-3 bg-slate-900/90 min-w-0">
+          <div className="p-3.5 border-b border-slate-800 space-y-3 bg-slate-900/90 min-w-0 shrink-0">
             <div className="flex items-center justify-between gap-2 min-w-0">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5 min-w-0">
                 <Search className="w-3.5 h-3.5 text-amber-400" />
@@ -1697,7 +1749,7 @@ export default function App() {
                     }
                     onBlur={(e) => {
                        if (!activeDeck.id) return;
-                       fetch(apiUrl(`/api/decks/${encodeURIComponent(activeDeck.id)}`), {
+                       deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
                          method: 'PATCH',
                          headers: { 'Content-Type': 'application/json' },
                          body: JSON.stringify({ action: 'set-name', name: e.target.value })
@@ -1725,6 +1777,41 @@ export default function App() {
                       {fmt}
                     </button>
                   ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      startNewOpeningHand(0);
+                      setShowPlaytestModal(true);
+                    }}
+                    className="app-icon-button"
+                    title="Test Hand"
+                  >
+                    <Shuffle className="w-4 h-4" />
+                    <span className="hidden md:inline">Test</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowSeparatedStacks((current) => !current)}
+                    className={`app-icon-button ${showSeparatedStacks ? 'is-active' : ''}`}
+                    title={showSeparatedStacks ? 'Show one card stack' : 'Arrange cards by type'}
+                    aria-pressed={showSeparatedStacks}
+                  >
+                    <LayoutGrid className="w-4 h-4" />
+                    <span className="hidden md:inline">
+                      {showSeparatedStacks ? 'Single stack' : 'Stacks'}
+                    </span>
+                  </button>
+
+                  <button
+                    onClick={() => openPostDialog()}
+                    className="app-icon-button"
+                    title="Share this deck with the community"
+                  >
+                    <Share2 className="w-4 h-4" />
+                    <span className="hidden md:inline">Share</span>
+                  </button>
                 </div>
 
               </div>
@@ -1841,7 +1928,7 @@ export default function App() {
                   >
                     <span
                       className="mini-color-dot"
-                      style={{ backgroundColor: item.color }}
+                      style={{ backgroundColor: item.accent }}
                     />
                     <span>{item.value}</span>
                   </div>
@@ -2352,7 +2439,7 @@ export default function App() {
                         <div className="flex items-center gap-2">
                           <span
                             className="w-3 h-3 rounded-full"
-                            style={{ backgroundColor: item.color }}
+                            style={{ backgroundColor: item.accent }}
                           />
                           <span className="text-slate-300 font-medium">{item.name}</span>
                         </div>
@@ -2418,7 +2505,7 @@ export default function App() {
                   </div>
                 ))}
 
-                <div className="pt-2 flex justify-between items-center">
+                {!profile && <div className="pt-2 flex justify-between items-center">
                   <button
                     onClick={handleResetDemoDecks}
                     className="text-xs text-slate-400 hover:text-amber-300 flex items-center gap-1"
@@ -2426,7 +2513,7 @@ export default function App() {
                     <RotateCcw className="w-3.5 h-3.5" />
                     Reset Demo Decks
                   </button>
-                </div>
+                </div>}
               </div>
             )}
           </div>
@@ -2474,7 +2561,43 @@ export default function App() {
             ))}
           </div>
         </aside>
+        </>)}
       </main>
+
+      {/* ================================================================== */}
+      {/* COMMUNITY: BROWSE / DECK DETAIL                                    */}
+      {/* ================================================================== */}
+      {inCommunity && (
+        <CommunityPage
+          route={route}
+          profile={profile}
+          ensureProfile={ensureProfile}
+          notify={triggerToast}
+          refreshToken={communityVersion}
+          onShare={() => openPostDialog()}
+          onEdit={(deck) => openPostDialog(deck)}
+        />
+      )}
+
+      {nameDialog && (
+        <SignInModal onClose={() => setNameDialog(false)} />
+      )}
+
+      {postDialog && (
+        <PostDeckModal
+          decks={decks}
+          activeDeckId={activeDeck.id}
+          editing={postDialog.editing}
+          profile={profile}
+          onClose={() => setPostDialog(null)}
+          onSaved={(id, wasEdit) => {
+            setPostDialog(null);
+            setCommunityVersion((version) => version + 1);
+            triggerToast(wasEdit ? 'Post updated.' : 'Your deck is now live in the community!');
+            window.location.hash = `#/community/deck/${encodeURIComponent(id)}`;
+          }}
+        />
+      )}
 
       {/* ================================================================== */}
       {/* MODAL 1: OPENING HAND & LONDON MULLIGAN SIMULATOR                  */}
@@ -2564,18 +2687,20 @@ export default function App() {
       {/* ================================================================== */}
       {showImportExportModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-3xl w-full p-5 shadow-2xl space-y-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
                 <h2 className="text-lg font-extrabold text-slate-100">
                   MTG Arena / MTGO Decklist Import & Export
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Copy your formatted decklist for MTG Arena or paste a list to import via Scryfall.
+                  Export the selected deck or import a list into a new deck using the name and format from New Deck.
                 </p>
               </div>
               <button
                 onClick={() => setShowImportExportModal(false)}
+                disabled={isImporting}
+                aria-label="Back to New Deck"
                 className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
               >
                 <X className="w-4 h-4" />
@@ -2586,11 +2711,12 @@ export default function App() {
               {/* Export Column */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-slate-300">
-                    Export Current Deck ({activeDeck.name})
+                  <label htmlFor="decklist-export" className="text-xs font-bold text-slate-300">
+                    {activeDeck.id ? `Export Current Deck (${activeDeck.name})` : 'No deck selected to export'}
                   </label>
                   <button
                     onClick={handleCopyExport}
+                    disabled={!activeDeck.id || !exportedArenaText}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold text-xs"
                   >
                     {copiedExport ? (
@@ -2605,6 +2731,7 @@ export default function App() {
                   </button>
                 </div>
                 <textarea
+                  id="decklist-export"
                   readOnly
                   value={exportedArenaText}
                   className="w-full h-64 bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs font-mono text-slate-200 focus:outline-none"
@@ -2614,8 +2741,8 @@ export default function App() {
               {/* Import Column */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-slate-300">
-                    Import Decklist from Text
+                  <label htmlFor="decklist-import" className="text-xs font-bold text-slate-300">
+                    Import New Deck: {newDeckName.trim() || '(enter a deck name)'}
                   </label>
                   <button
                     onClick={handleImportDeckText}
@@ -2623,15 +2750,18 @@ export default function App() {
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs disabled:opacity-50"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    {isImporting ? 'Resolving via Scryfall...' : 'Import Deck'}
+                    {isImporting ? 'Resolving via Scryfall...' : 'Import New Deck'}
                   </button>
                 </div>
                 <textarea
+                  id="decklist-import"
                   value={importText}
-                  onChange={(e) => setImportText(e.target.value)}
-                  placeholder={`Paste Arena format here, e.g.:\nCommander\n1 Niv-Mizzet, Parun\n\nDeck\n1 Sol Ring\n1 Counterspell\n1Rhystic Study`}
+                  onChange={(e) => { setImportText(e.target.value); setImportError(''); }}
+                  placeholder={`Commander\n1 Niv-Mizzet, Parun\n\nDeck\n1 Sol Ring\n1 Counterspell\n\nSideboard\n1 Lightning Bolt`}
                   className="w-full h-64 bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-xl p-3 text-xs font-mono text-slate-200 focus:outline-none"
                 />
+                <p className="text-xs text-slate-400">Use Commander, Deck and Sideboard headings to assign zones. Card types are loaded from Scryfall.</p>
+                {importError && <p role="alert" className="text-xs text-rose-400">{importError}</p>}
               </div>
             </div>
           </div>
@@ -2641,7 +2771,7 @@ export default function App() {
       {/* ================================================================== */}
       {/* MODAL 3: NEW DECK MODAL                                            */}
       {/* ================================================================== */}
-      {showNewDeckModal && (
+      {showNewDeckModal && !showImportExportModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
           <form
             onSubmit={handleCreateDeck}
@@ -2662,10 +2792,11 @@ export default function App() {
 
             <div className="space-y-3">
               <div>
-                <label className="text-xs font-bold text-slate-300 block mb-1">
+                <label htmlFor="new-deck-name" className="text-xs font-bold text-slate-300 block mb-1">
                   Deck Name
                 </label>
                 <input
+                  id="new-deck-name"
                   type="text"
                   required
                   value={newDeckName}
@@ -2699,6 +2830,13 @@ export default function App() {
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => { setImportError(''); setShowImportExportModal(true); }}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" /> Import / Export
+              </button>
               <button
                 type="button"
                 onClick={() => setShowNewDeckModal(false)}
