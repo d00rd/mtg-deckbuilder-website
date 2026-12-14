@@ -118,3 +118,4 @@ test('Google OAuth creates a verified session and blocks guest access', async ()
     }
   }
 });
+

@@ -150,6 +150,43 @@ test('migrates a legacy schema without losing decks and supports community write
     const post = await request('/api/community/decks', {
       method: 'POST', ...json({ sourceDeckId: 'author-deck', title: 'Shared deck', description: 'Description', tags: [] }, author.token)
     });
+    const cardMatches = await request('/api/community/decks?card=old%20card');
+    assert.ok(cardMatches.decks.some((deck) => deck.id === post.id));
+    assert.equal((await request('/api/community/decks?card=old')).total, 0);
+    const compared = await request('/api/decks/compare', {
+      method: 'POST', ...json({ ids: ['author-deck'], communityDeckId: post.id }, author.token)
+    });
+    assert.deepEqual(compared.overlap.shared, ['Old Card']);
+    const deniedComparison = await fetch(`${base}/api/decks/compare`, {
+      method: 'POST', ...json({ ids: ['author-deck'], communityDeckId: post.id }, reviewer.token)
+    });
+    assert.equal(deniedComparison.status, 404);
+    const firstSnapshot = await request('/api/decks/author-deck', {
+      method: 'PATCH', ...json({ action: 'snapshot', name: 'First' }, author.token)
+    });
+    const versionId = firstSnapshot.deck.versions[0].id;
+    await request('/api/decks/author-deck', {
+      method: 'PATCH', ...json({ action: 'add-card', card: { id: 'new-card', name: 'New Card' }, zone: 'sideboard' }, author.token)
+    });
+    await request('/api/decks/author-deck', {
+      method: 'PATCH', ...json({ action: 'snapshot', name: 'Second' }, author.token)
+    });
+    await request('/api/decks/author-deck', {
+      method: 'PATCH', ...json({ action: 'restore-version', versionId }, author.token)
+    });
+    await request('/api/decks/author-deck', {
+      method: 'PATCH', ...json({ action: 'add-card', card: { id: 'new-card', name: 'New Card' }, zone: 'mainboard' }, author.token)
+    });
+    const branchSnapshot = await request('/api/decks/author-deck', {
+      method: 'PATCH', ...json({ action: 'snapshot', name: 'Branch' }, author.token)
+    });
+    assert.equal(branchSnapshot.deck.versions[0].parentVersionId, versionId);
+    const undo = await request('/api/decks/author-deck', {
+      method: 'PATCH', ...json({
+        action: 'undo-version', versionId: branchSnapshot.deck.versions[0].id, parentVersionId: versionId
+      }, author.token)
+    });
+    assert.equal(undo.deck.appliedVersionId, versionId);
     await request(`/api/community/decks/${post.id}/rating`, { method: 'PUT', ...json({ stars: 4 }, reviewer.token) });
     await request(`/api/community/decks/${post.id}/comments`, { method: 'POST', ...json({ body: 'Nice deck' }, reviewer.token) });
     await stop();
@@ -159,6 +196,10 @@ test('migrates a legacy schema without losing decks and supports community write
     assert.equal(published.rating.count, 1);
     assert.equal((await request(`/api/community/decks/${post.id}/comments`)).total, 1);
     assert.equal((await request('/api/decks/new-deck')).entries[0].card.id, 'new-card');
+    const persistedDeck = await request('/api/decks/author-deck', { headers: { Cookie: `arcane_session=${author.token}` } });
+    assert.equal(persistedDeck.appliedVersionId, versionId);
+    assert.equal(persistedDeck.versions[0].parentVersionId, versionId);
+    assert.equal(persistedDeck.versions.length, 3);
     await request('/api/decks/demo/reset', { method: 'POST' });
     assert.equal((await request('/api/decks/author-deck', { headers: { Cookie: `arcane_session=${author.token}` } })).name, 'Author deck');
     assert.equal((await client.query("SELECT COUNT(*)::int AS count FROM decks WHERE id = 'old-deck'")).rows[0].count, 1);

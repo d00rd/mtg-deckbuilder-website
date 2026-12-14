@@ -8,6 +8,9 @@ import pg from 'pg';
 import { randomUUID } from 'crypto';
 import { initCommunitySchema, registerCommunityRoutes } from './community.js';
 import { createScryfallClient } from './scryfall.js';
+import { createOracleCards, downloadOracleCards } from './oracle-cards.js';
+import { importDecklistFromUrl } from './deck-import.js';
+import { getSnapshotState, getVersionGraph } from '../src/versionUtils.js';
 
 const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
@@ -211,10 +214,14 @@ async function initDatabase() {
         name VARCHAR(255) NOT NULL,
         format VARCHAR(32) NOT NULL DEFAULT 'commander',
         description TEXT DEFAULT '',
+        metadata JSONB DEFAULT '{}'::jsonb,
         commander_card_id TEXT REFERENCES cards(scryfall_id) ON DELETE SET NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+    `);
+    await client.query(`
+      ALTER TABLE decks ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
     `);
     // Table 4: deck_cards (Many-to-Many Join Table)
     await client.query(`
@@ -399,6 +406,12 @@ function normalizeDeck(deck) {
     name: deck.name,
     format: deck.format || 'commander',
     description: deck.description || '',
+    budget: deck.budget || {},
+    versions: Array.isArray(deck.versions) ? deck.versions : [],
+    appliedVersionId: deck.appliedVersionId !== undefined
+      ? deck.appliedVersionId
+      : deck.metadata?.appliedVersionId || null,
+    metadata: deck.metadata || {},
     entries: Array.isArray(deck.entries)
       ? deck.entries.map((entry) => ({
           card: entry.card,
@@ -416,6 +429,7 @@ async function readDecksFromPostgres(userId) {
        d.name,
        d.format,
        d.description,
+       d.metadata,
        d.commander_card_id,
        d.created_at,
        d.updated_at,
@@ -452,7 +466,11 @@ async function readDecksFromPostgres(userId) {
     [userId]
   );
 
-  return rows.map(normalizeDeck);
+  return rows.map((row) => normalizeDeck({
+    ...row,
+    budget: row.metadata?.budget || {},
+    versions: row.metadata?.versions || []
+  }));
 }
 
 async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
@@ -516,12 +534,13 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
 
     // 3. Upsert deck metadata in `decks`
     const savedDeck = await client.query(
-      `INSERT INTO decks (id, user_id, name, format, description, commander_card_id, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+      `INSERT INTO decks (id, user_id, name, format, description, metadata, commander_card_id, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, NOW())
        ON CONFLICT (id) DO UPDATE SET
          name = EXCLUDED.name,
          format = EXCLUDED.format,
          description = EXCLUDED.description,
+         metadata = EXCLUDED.metadata,
          commander_card_id = EXCLUDED.commander_card_id,
          updated_at = NOW()
        WHERE decks.user_id = EXCLUDED.user_id
@@ -532,6 +551,7 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
         normalized.name,
         normalized.format,
         normalized.description,
+        JSON.stringify({ budget: normalized.budget, versions: normalized.versions, appliedVersionId: normalized.appliedVersionId }),
         commanderCardId
       ]
     );
@@ -579,7 +599,12 @@ async function deleteDeckFromPostgres(deckId, userId) {
 // ============================================================================
 const searchCache = new Map();
 const CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
-const scryfall = createScryfallClient();
+const oracleFile = process.env.ORACLE_CARDS_FILE || path.join(__dirname, '..', 'oracle-cards-20261214100159.jsonl');
+let oracle = fs.existsSync(oracleFile) ? createOracleCards(oracleFile) : null;
+if (process.env.ORACLE_CARDS_FILE && !oracle) {
+  console.warn(`Oracle card snapshot not found: ${oracleFile}`);
+}
+const scryfall = createScryfallClient({ oracle });
 
 const BASIC_LANDS = new Set([
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
@@ -880,7 +905,7 @@ app.get('/api/cards/search', async (req, res) => {
       source: 'server-cache',
       query: scryfallQuery,
       total_cards: cached.data.length,
-      data: cached.data
+      data: cached.data.map((card) => ({ ...card, card_data_source: 'scryfall-cache' }))
     });
   }
 
@@ -889,6 +914,16 @@ app.get('/api/cards/search', async (req, res) => {
     const response = await scryfall.get(url);
 
     if (!response.ok) {
+      if (response.status === 429 && oracle) {
+        const result = await oracle.search(scryfallQuery);
+        return res.json({
+          source: 'oracle-file',
+          query: scryfallQuery,
+          total_cards: result.total,
+          data: result.cards.map((card) => ({ ...card, card_data_source: 'oracle-file' })),
+          warning: 'Scryfall is rate-limited; local snapshot data may be out of date.'
+        });
+      }
       if (response.status === 429 && cached) {
         const retryAfter = response.headers.get('retry-after');
         return res
@@ -897,7 +932,7 @@ app.get('/api/cards/search', async (req, res) => {
             source: 'server-cache-stale',
             query: scryfallQuery,
             total_cards: cached.data.length,
-            data: cached.data,
+            data: cached.data.map((card) => ({ ...card, card_data_source: 'scryfall-cache' })),
             warning: 'Scryfall is currently rate-limited; showing the last cached result.'
           });
       }
@@ -921,10 +956,14 @@ app.get('/api/cards/search', async (req, res) => {
       source: 'scryfall-live',
       query: scryfallQuery,
       total_cards: cards.length,
-      data: cards
+      data: cards.map((card) => ({ ...card, card_data_source: 'scryfall-live' }))
     });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to reach Scryfall API', details: error.message });
+    console.error('Card search failed:', error);
+    res.status(error.status === 429 ? 429 : 500).json({
+      error: error.status === 429 ? error.message : 'Failed to search card data',
+      ...(error.status === 429 ? {} : { details: error.message })
+    });
   }
 });
 
@@ -932,7 +971,7 @@ app.get('/api/cards/search', async (req, res) => {
 // 7. DECK CRUD ENDPOINTS (PostgreSQL with disk fallback)
 // ============================================================================
 
-registerCommunityRoutes(app, {
+const community = registerCommunityRoutes(app, {
   getPool: () => pool,
   isDbReady: () => isDbConnected,
   dataDir: DATA_DIR,
@@ -1051,6 +1090,17 @@ app.post('/api/decks', async (req, res) => {
   }
 });
 
+app.post('/api/decks/import-link', async (req, res) => {
+  try {
+    const imported = await importDecklistFromUrl(req.body?.url);
+    res.json(imported);
+  } catch (error) {
+    console.error('Failed to import deck link:', error);
+    const status = error.status === 400 || error.status === 502 ? error.status : 500;
+    res.status(status).json({ error: status === 500 ? 'Failed to import deck link' : error.message });
+  }
+});
+
 // DELETE a deck
 app.delete('/api/decks/:id', async (req, res) => {
   try {
@@ -1092,6 +1142,107 @@ app.get('/api/decks/:id/view', async (req, res) => {
   }
 });
 
+// POST /api/decks/:id/clone — Create an independent copy of a deck.
+app.post('/api/decks/:id/clone', async (req, res) => {
+  try {
+    const decks = await readUserDecks(req.profile);
+    const source = decks.find((item) => item.id === req.params.id);
+    if (!source) return res.status(404).json({ error: 'Deck not found' });
+    const clone = {
+      ...structuredClone(source),
+      id: `deck-${randomUUID()}`,
+      name: `${source.name} (Copy)`,
+      versions: [],
+      appliedVersionId: null
+    };
+    if (pool && isDbConnected) await saveDeckToPostgres(clone, req.profile?.id || DEMO_USER_ID);
+    else {
+      decks.push(clone);
+      writeUserDecks(req.profile, decks);
+    }
+    res.status(201).json(clone);
+  } catch (error) {
+    console.error('Failed to clone deck:', error);
+    res.status(500).json({ error: 'Failed to clone deck' });
+  }
+});
+
+// POST /api/decks/compare — Compare deck overlap and aggregate analytics.
+app.post('/api/decks/compare', async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body.ids) ? req.body.ids : [];
+    const communityDeckId = req.body.communityDeckId;
+    if (communityDeckId ? ids.length !== 1 || typeof communityDeckId !== 'string' : ids.length !== 2) {
+      return res.status(400).json({ error: 'Select two decks to compare' });
+    }
+    const decks = await readUserDecks(req.profile);
+    const a = decks.find((deck) => deck.id === ids[0]);
+    let b = decks.find((deck) => deck.id === ids[1]);
+    if (communityDeckId) {
+      const published = await community.getDeck(communityDeckId);
+      b = published && { id: published.id, name: published.title, format: published.format, entries: published.entries };
+    }
+    if (!a || !b) return res.status(404).json({ error: 'One or both decks were not found' });
+    const counts = (deck) => new Map(
+      (deck.entries || []).filter((entry) => entry.zone !== 'sideboard')
+        .map((entry) => [entry.card.name, entry.quantity])
+    );
+    const aCounts = counts(a);
+    const bCounts = counts(b);
+    const shared = [...aCounts.keys()].filter((name) => bCounts.has(name));
+    const uniqueToA = [...aCounts.keys()].filter((name) => !bCounts.has(name));
+    const uniqueToB = [...bCounts.keys()].filter((name) => !aCounts.has(name));
+    res.json({
+      decks: [
+        { deck: a, analytics: buildAnalytics(a) },
+        { deck: b, analytics: buildAnalytics(b) }
+      ],
+      overlap: {
+        sharedCount: shared.length,
+        overlapPercent: Math.round((shared.length / Math.max(1, new Set([...aCounts.keys(), ...bCounts.keys()]).size)) * 100),
+        shared,
+        uniqueToA,
+        uniqueToB
+      }
+    });
+  } catch (error) {
+    console.error('Failed to compare decks:', error);
+    res.status(500).json({ error: 'Failed to compare decks' });
+  }
+});
+
+// POST /api/decks/:id/recommendations — Co-occurrence suggestions from decks in the same format.
+app.post('/api/decks/:id/recommendations', async (req, res) => {
+  try {
+    const decks = await readUserDecks(req.profile);
+    const active = decks.find((deck) => deck.id === req.params.id);
+    if (!active) return res.status(404).json({ error: 'Deck not found' });
+    const activeNames = new Set((active.entries || []).map((entry) => entry.card.name));
+    const candidates = new Map();
+    for (const deck of decks) {
+      if (deck.id === active.id || deck.format !== active.format) continue;
+      const names = new Set((deck.entries || []).map((entry) => entry.card.name));
+      const shared = [...names].filter((name) => activeNames.has(name)).length;
+      if (shared === 0) continue;
+      for (const entry of deck.entries || []) {
+        if (activeNames.has(entry.card.name)) continue;
+        const candidate = candidates.get(entry.card.name) || { card: entry.card, score: 0, decks: 0 };
+        candidate.score += shared;
+        candidate.decks += 1;
+        candidates.set(entry.card.name, candidate);
+      }
+    }
+    const recommendations = [...candidates.values()]
+      .sort((a, b) => b.decks - a.decks || b.score - a.score)
+      .slice(0, 12)
+      .map(({ card, score, decks: deckCount }) => ({ card, score, deckCount }));
+    res.json({ recommendations });
+  } catch (error) {
+    console.error('Failed to recommend cards:', error);
+    res.status(500).json({ error: 'Failed to recommend cards' });
+  }
+});
+
 async function resolveScryfallCard(name) {
   return scryfall.named(name);
 }
@@ -1103,7 +1254,7 @@ app.patch('/api/decks/:id', async (req, res) => {
     const deck = allDecks.find((item) => item.id === req.params.id);
     if (!deck) return res.status(404).json({ error: 'Deck not found' });
 
-    const { action, card, cardName, zone, fromZone, toZone, delta, format, text, name } = req.body;
+    const { action, card, cardName, zone, fromZone, toZone, delta, format, text, name, budget, versionId, parentVersionId } = req.body;
 
     if (action === 'set-name') {
       if (!String(name || '').trim()) return res.status(400).json({ error: 'Deck name is required' });
@@ -1158,6 +1309,58 @@ app.patch('/api/decks/:id', async (req, res) => {
     } else if (action === 'import-arena') {
       const parseResponse = await resolveArenaText(text);
       deck.entries = parseResponse.entries;
+    } else if (action === 'set-budget') {
+      const limit = Math.max(0, Number(budget?.limit) || 0);
+      deck.budget = {
+        limit,
+        currency: budget?.currency === 'EUR' ? 'EUR' : 'USD'
+      };
+    } else if (action === 'snapshot') {
+      const versions = Array.isArray(deck.versions) ? deck.versions : [];
+      const state = getSnapshotState(deck);
+      if (state.matching) {
+        return res.status(409).json({
+          error: state.applied
+            ? 'There are no card or format changes since the applied version.'
+            : 'This deck matches an existing snapshot. Restore it to mark it as applied.'
+        });
+      }
+      const version = {
+        id: `version-${randomUUID()}`,
+        parentVersionId: state.parent?.id || null,
+        ...(state.inferredParent ? { parentInferred: true } : {}),
+        label: name || `Snapshot ${versions.length + 1}`,
+        createdAt: new Date().toISOString(),
+        entries: structuredClone(deck.entries),
+        format: deck.format,
+        name: deck.name
+      };
+      versions.unshift(version);
+      deck.versions = versions.slice(0, 25);
+      deck.appliedVersionId = version.id;
+    } else if (action === 'restore-version') {
+      const versions = Array.isArray(deck.versions) ? deck.versions : [];
+      const version = versions.find((item) => item.id === versionId);
+      if (!version) return res.status(404).json({ error: 'Deck version not found' });
+      deck.entries = structuredClone(version.entries);
+      deck.format = version.format || deck.format;
+      deck.appliedVersionId = version.id;
+    } else if (action === 'undo-version') {
+      if (typeof versionId !== 'string' || typeof parentVersionId !== 'string') {
+        return res.status(400).json({ error: 'The applied version and its parent are required' });
+      }
+      if (deck.appliedVersionId !== versionId) {
+        return res.status(409).json({ error: 'The applied version has changed. Reload the page and try again.' });
+      }
+      const graph = getVersionGraph(Array.isArray(deck.versions) ? deck.versions : []);
+      const applied = graph.byId.get(versionId);
+      const parent = graph.byId.get(parentVersionId)?.version;
+      if (!applied || applied.parentId !== parentVersionId || !parent) {
+        return res.status(409).json({ error: 'The parent version is no longer available. Reload the page and try again.' });
+      }
+      deck.entries = structuredClone(parent.entries);
+      deck.format = parent.format || deck.format;
+      deck.appliedVersionId = parent.id;
     } else {
       return res.status(400).json({ error: 'Unknown deck action' });
     }
@@ -1289,7 +1492,7 @@ app.get('/api/cards/named', async (req, res) => {
     if (!card) return res.status(404).json({ error: 'Card not found' });
     res.json(card);
   } catch (error) {
-    if (error.status === 429) return res.status(429).json({ error: 'Scryfall is temporarily rate-limited. Please try again.' });
+    if (error.status === 429) return res.status(429).json({ error: error.message });
     res.status(500).json({ error: 'Failed to resolve card', details: error.message });
   }
 });
@@ -1421,6 +1624,38 @@ app.post('/api/decks/parse', (req, res) => {
   }
 });
 
+app.get('/api/decks/:id/export', async (req, res) => {
+  try {
+    const decks = await readUserDecks(req.profile);
+    const deck = decks.find((item) => item.id === req.params.id);
+    if (!deck) return res.status(404).json({ error: 'Deck not found' });
+
+    const format = String(req.query.format || 'arena').toLowerCase();
+    if (format === 'csv') {
+      const csv = [
+        'Quantity,Name,Set,Collector Number,Zone',
+        ...deck.entries.map((entry) => {
+          const setCode = entry.card.set || '';
+          const collectorNumber = entry.card.collector_number || '';
+          const escapedName = `"${String(entry.card.name).replaceAll('"', '""')}"`;
+          return `${entry.quantity},${escapedName},${setCode},${collectorNumber},${entry.zone}`;
+        })
+      ].join('\n');
+      res.type('text/csv').send(csv);
+      return;
+    }
+    if (format === 'mtgo') {
+      const lines = deck.entries.map((entry) => `${entry.quantity} ${entry.card.name}`);
+      res.type('text/plain').send(lines.join('\n'));
+      return;
+    }
+    res.type('text/plain').send(buildArenaExport(deck));
+  } catch (error) {
+    console.error('Failed to export deck:', error);
+    res.status(500).json({ error: 'Failed to export deck' });
+  }
+});
+
 // ============================================================================
 // 10. SERVER STARTUP & DATABASE INITIALIZATION
 // ============================================================================
@@ -1430,6 +1665,19 @@ if (!process.env.VERCEL) {
     console.log(`🔥 ArcaneForge Backend API running on http://localhost:${PORT}`);
     console.log(`🔍 Health check: http://localhost:${PORT}/api/health`);
     console.log(`============================================================`);
+
+    if (!oracle) {
+      console.log('Downloading the Scryfall Oracle card snapshot in the background...');
+      downloadOracleCards(oracleFile)
+        .then(() => {
+          oracle = createOracleCards(oracleFile);
+          scryfall.setOracle(oracle);
+          console.log(`Oracle card snapshot ready: ${oracleFile}`);
+        })
+        .catch((error) => {
+          console.warn(`Oracle card snapshot download failed: ${error.message}`);
+        });
+    }
 
     if (pool) {
       console.log('⚡ Connecting to Neon PostgreSQL...');

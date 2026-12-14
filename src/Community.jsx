@@ -16,7 +16,6 @@ import {
   Star,
   Trash2,
   Users,
-  X,
   XCircle
 } from 'lucide-react';
 import {
@@ -29,6 +28,7 @@ import {
 } from 'recharts';
 import { apiUrl } from './api';
 import { ManaCostBadges, getPrimaryCategory } from './cardUtils.jsx';
+import { Modal } from './Modal.jsx';
 import './community.css';
 
 // ============================================================================
@@ -39,6 +39,13 @@ const LIMITS = { title: 100, description: 5000, comment: 1000, tags: 8 };
 
 export function parseRoute(hash) {
   const parts = String(hash || '').replace(/^#\/?/, '').split('/').filter(Boolean);
+  if (parts[0] === 'deck' && parts[1]) {
+    try {
+      return { view: 'builder', deckId: decodeURIComponent(parts[1]) };
+    } catch {
+      return { view: 'builder' };
+    }
+  }
   if (parts[0] !== 'community') return { view: 'builder' };
   if (parts[1] === 'deck' && parts[2]) {
     try {
@@ -151,44 +158,11 @@ function Spinner({ label = 'Loading' }) {
   return <div className="cm-spinner" role="status" aria-label={label} />;
 }
 
-function Modal({ title, onClose, children, size = 'md' }) {
-  useEffect(() => {
-    const onKey = (event) => {
-      if (event.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', onKey);
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = previous;
-    };
-  }, [onClose]);
-
-  return (
-    <div
-      className="cm-backdrop"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div className={`cm-modal cm-modal-${size}`} role="dialog" aria-modal="true" aria-label={title}>
-        <div className="cm-modal-head">
-          <h2>{title}</h2>
-          <button type="button" className="cm-icon-btn" onClick={onClose} aria-label="Close">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-}
-
-function ConfirmModal({ title, message, confirmLabel, busy, onConfirm, onClose }) {
+export function ConfirmModal({ title, message, confirmLabel, busy, error, onConfirm, onClose }) {
   return (
     <Modal title={title} onClose={onClose} size="sm">
       <p className="cm-modal-text">{message}</p>
+      {error && <p className="cm-error" role="alert">{error}</p>}
       <div className="cm-modal-actions">
         <button type="button" className="cm-btn" onClick={onClose} disabled={busy}>Cancel</button>
         <button type="button" className="cm-btn cm-btn-danger" onClick={onConfirm} disabled={busy}>
@@ -199,26 +173,62 @@ function ConfirmModal({ title, message, confirmLabel, busy, onConfirm, onClose }
   );
 }
 
-function CardLightbox({ card, onClose }) {
+function CardLightbox({ card, index, total, onNavigate, onClose }) {
   const faces = card.card_faces?.filter((face) => face.image_uris) || [];
   const images = faces.length > 1
     ? faces.map((face) => face.image_uris.normal)
     : [card.image_uris?.normal || faces[0]?.image_uris?.normal].filter(Boolean);
 
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        onNavigate(event.key === 'ArrowLeft' ? -1 : 1);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onNavigate]);
+
   return (
-    <Modal title={card.name} onClose={onClose} size="lg">
+    <Modal title={card.name} onClose={onClose} size="xl">
       <div className="cm-lightbox">
-        {images.length > 0 ? (
-          images.map((src) => <img key={src} src={src} alt={card.name} />)
-        ) : (
-          <p className="cm-muted">No image available for this card.</p>
-        )}
-        <div className="cm-lightbox-meta">
-          <p><strong>{card.name}</strong></p>
-          {card.mana_cost && <ManaCostBadges manaCost={card.mana_cost} size="md" />}
-          <p className="cm-muted">{card.type_line}</p>
-          {card.oracle_text && <p className="cm-oracle">{card.oracle_text}</p>}
+        <button
+          type="button"
+          className="cm-lightbox-nav"
+          onClick={() => onNavigate(-1)}
+          disabled={total < 2}
+          aria-label="Previous card"
+          title="Previous card"
+        >
+          <ChevronLeft className="w-5 h-5" />
+        </button>
+        <div className="cm-lightbox-content">
+          {images.length > 0 ? (
+            images.map((src) => <img key={src} src={src} alt={card.name} />)
+          ) : (
+            <p className="cm-muted">No image available for this card.</p>
+          )}
+          <div className="cm-lightbox-meta">
+            <p><strong>{card.name}</strong></p>
+            {card.mana_cost && <ManaCostBadges manaCost={card.mana_cost} size="md" />}
+            <p className="cm-muted">{card.type_line}</p>
+            {card.oracle_text && <p className="cm-oracle">{card.oracle_text}</p>}
+          </div>
         </div>
+        <button
+          type="button"
+          className="cm-lightbox-nav"
+          onClick={() => onNavigate(1)}
+          disabled={total < 2}
+          aria-label="Next card"
+          title="Next card"
+        >
+          <ChevronRight className="w-5 h-5" />
+        </button>
+        <p className="cm-lightbox-position" aria-live="polite">
+          {index + 1} / {total}
+        </p>
       </div>
     </Modal>
   );
@@ -887,7 +897,7 @@ function DeckDetail({ id, profile, ensureProfile, notify, refreshToken, onEdit }
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState('');
   const [ratingBusy, setRatingBusy] = useState(false);
-  const [lightboxCard, setLightboxCard] = useState(null);
+  const [lightboxIndex, setLightboxIndex] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -974,6 +984,16 @@ function DeckDetail({ id, profile, ensureProfile, notify, refreshToken, onEdit }
   };
 
   const groups = useMemo(() => (detail ? groupEntries(detail.deck.entries) : []), [detail]);
+  const lightboxCards = useMemo(
+    () => groups.flatMap((group) => group.entries.map((entry) => entry.card)),
+    [groups]
+  );
+  const navigateLightbox = useCallback((direction) => {
+    setLightboxIndex((current) => {
+      if (current === null || lightboxCards.length < 2) return current;
+      return (current + direction + lightboxCards.length) % lightboxCards.length;
+    });
+  }, [lightboxCards.length]);
 
   if (error) {
     return (
@@ -1127,7 +1147,11 @@ function DeckDetail({ id, profile, ensureProfile, notify, refreshToken, onEdit }
                 <ul>
                   {group.entries.map((entry) => (
                     <li key={`${entry.zone}-${entry.card.id}`}>
-                      <button type="button" className="cm-card-row" onClick={() => setLightboxCard(entry.card)}>
+                      <button
+                        type="button"
+                        className="cm-card-row"
+                        onClick={() => setLightboxIndex(lightboxCards.indexOf(entry.card))}
+                      >
                         <span className="cm-qty">{entry.quantity}</span>
                         <span className="cm-card-name">{entry.card.name}</span>
                         <ManaCostBadges manaCost={entry.card.mana_cost} />
@@ -1151,7 +1175,15 @@ function DeckDetail({ id, profile, ensureProfile, notify, refreshToken, onEdit }
         </div>
       </div>
 
-      {lightboxCard && <CardLightbox card={lightboxCard} onClose={() => setLightboxCard(null)} />}
+      {lightboxIndex !== null && lightboxCards[lightboxIndex] && (
+        <CardLightbox
+          card={lightboxCards[lightboxIndex]}
+          index={lightboxIndex}
+          total={lightboxCards.length}
+          onNavigate={navigateLightbox}
+          onClose={() => setLightboxIndex(null)}
+        />
+      )}
       {confirmDelete && (
         <ConfirmModal
           title="Delete this post?"

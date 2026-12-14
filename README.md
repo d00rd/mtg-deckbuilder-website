@@ -17,9 +17,27 @@ Guests use the shared demo decks. Google-signed-in users start with an empty dec
 
 To import or export, open **New**, enter the new deck's name and format, and select **Import / Export**. Import creates a new deck without replacing the selected deck. Use `Commander`, `Deck` and `Sideboard` headings, followed by lines such as `1 Sol Ring` or `4 Lightning Bolt (M11) 146`; common card-type headings are also accepted. Card types and details are retrieved from Scryfall by name; set and collector numbers are accepted but do not select a specific printing. An invalid line or unknown card stops the import without saving a partial deck. Export copies the currently selected deck.
 
+### Scryfall rate-limit fallback
+
+When Scryfall returns HTTP 429, the backend can use a local Oracle card snapshot for card searches and deck imports. On normal server startup, if the default `oracle-cards-20261214100159.jsonl` file in the project root is missing, the backend downloads the latest Scryfall Oracle data in the background and decompresses it to that file. Set `ORACLE_CARDS_FILE` to an absolute path to use or download the snapshot elsewhere; its parent directory must exist and be writable. Existing snapshots are not updated automatically. Delete or replace one and restart the backend to refresh it. The download needs internet access and substantial disk space; failures are logged and do not prevent startup. On Vercel, automatic downloading is disabled and the optional snapshot must already be present. The first fallback reads and indexes the file, which can take time and memory.
+
+The card browser identifies live Scryfall, cached Scryfall, and local snapshot results. Imported cards retain their source, which is shown in the card inspector. Snapshot prices, legalities, and other data may be outdated, and even live or cached data can age after it is saved.
+
+During rate limiting, imports match exact card or face names case-insensitively rather than Scryfall's fuzzy matching. If a name is missing or ambiguous in the snapshot, the import fails without saving a partial deck. Local search supports plain card-name terms, the app's color, type and USD/EUR price filters, and `f:commander`, not arbitrary Scryfall query syntax; results and ranking may differ from Scryfall. If the file is absent or a query is unsupported, the API reports the rate limit; an existing stale search cache can still be used when the file is absent. The backend pauses new Scryfall requests for the `Retry-After` duration, or 60 seconds when it is absent.
+
+In the card browser, set an optional minimum and/or maximum price and choose USD or EUR to filter paper-card searches. Cards without a price in the selected currency are excluded. Prices are estimates from the selected Scryfall printing or local snapshot and may be outdated.
+
 ### Community page
 
 Open **Community** to browse decks. Sharing, rating and commenting require Google sign-in; posts show the name returned by Google. Existing guest posts remain visible but their old guest credentials no longer grant access. Validation, ownership and rating rules are enforced by the server.
+
+The card inspector links to other decks containing the same card name: your own decks and published community snapshots. Private decks belonging to other accounts are not visible. Use **Compare** to compare the current deck with another of your decks or search and select a community deck.
+
+**Versions** marks the most recently saved or restored snapshot as applied and flags subsequent card or format changes. A snapshot requires a card or format change relative to the applied snapshot. The graph links snapshots to their parent; saving after restoring an older snapshot creates a color-coded branch. Expand a snapshot to see changes from its parent, including card quantities and zones, or expand the applied snapshot's current changes. Restoring a snapshot restores cards and format, not the deck name or budget.
+
+Older snapshots without recorded ancestry are shown in creation order as inferred history. If no applied version is recorded, restoring a snapshot establishes it; otherwise a new snapshot uses the latest snapshot as an inferred parent. If the deck already matches a snapshot, restore it instead. History retains up to 25 snapshots, so an older parent may no longer be available for comparison.
+
+Use **Undo** on the applied version to restore its parent after confirmation. This replaces current card and format changes but keeps the undone snapshot and its branches in the graph; it does not delete versions. Undo is unavailable when the parent is missing.
 
 Set `MOCK=true` in the backend environment and restart it to add demo posts and comments alongside real community posts, with either PostgreSQL or file storage. Demo decks are intentionally partial examples; ratings and comments on them are kept only in each server instance's memory and reset on restart. Real community data is not modified. Leave `MOCK` unset, or set it to `false` or `0`, to disable the demo posts.
 

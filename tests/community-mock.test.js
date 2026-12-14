@@ -20,7 +20,9 @@ test('mock community posts coexist with real posts without changing stored data'
     }],
     decks: [{
       id: 'real-deck', authorId: 'real-user', title: 'Real deck', description: '',
-      format: 'modern', tags: [], entries: [], createdAt: '2020-01-01T00:00:00.000Z',
+      format: 'modern', tags: [],
+      entries: [{ card: { id: 'exact-card', name: 'Exact Card' }, quantity: 1, zone: 'sideboard' }],
+      createdAt: '2020-01-01T00:00:00.000Z',
       updatedAt: '2020-01-01T00:00:00.000Z'
     }],
     ratings: [], comments: []
@@ -73,6 +75,15 @@ test('mock community posts coexist with real posts without changing stored data'
     const filtered = await (await fetch(`${base}/decks?q=lightning%20bolt&format=modern`)).json();
     assert.equal(filtered.total, 1);
     assert.equal(filtered.decks[0].title, 'Modern Burn (demo)');
+    const cardMatches = await (await fetch(`${base}/decks?card=lightning%20bolt`)).json();
+    assert.ok(cardMatches.decks.some((deck) => deck.title === 'Modern Burn (demo)'));
+    const partialCard = await (await fetch(`${base}/decks?card=lightning`)).json();
+    assert.equal(partialCard.total, 0);
+    const firstCardPage = await (await fetch(`${base}/decks?card=exact%20card`)).json();
+    const secondCardPage = await (await fetch(`${base}/decks?card=exact%20card&page=2`)).json();
+    assert.equal(firstCardPage.total, 13);
+    assert.equal(firstCardPage.decks.length, 12);
+    assert.equal(secondCardPage.decks.length, 1);
     const mine = await (await fetch(`${base}/decks?mine=1`, { headers: { Cookie: `arcane_session=${token}` } })).json();
     assert.equal(mine.total, 13);
     assert.ok(mine.decks.every((deck) => deck.id.startsWith('real-deck')));

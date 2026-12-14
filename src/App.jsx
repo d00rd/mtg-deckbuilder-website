@@ -1,11 +1,14 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { apiUrl } from './api';
 import { ManaCostBadges, getPrimaryCategory } from './cardUtils.jsx';
+import { getSnapshotState, getVersionChanges, getVersionGraph, versionMatchesDeck } from './versionUtils.js';
 import cardImageFallback from './assets/card-image-fallback.svg';
+import { Modal } from './Modal.jsx';
 import {
   CommunityPage,
   SignInModal,
   PostDeckModal,
+  ConfirmModal,
   communityFetch,
   parseRoute
 } from './Community.jsx';
@@ -22,38 +25,30 @@ import {
   ShieldAlert,
   Sparkles,
   Layers,
-  List,
   LayoutGrid,
   Shuffle,
-  Download,
   Upload,
   RotateCcw,
   RefreshCw,
   Crown,
-  BookOpen,
   BarChart3,
   CheckCircle2,
   AlertTriangle,
   XCircle,
   Copy,
   Check,
+  ChevronLeft,
   ChevronRight,
-  Info,
-  Euro,
   DollarSign,
   Database,
   Server,
   Globe,
   SlidersHorizontal,
+  LogIn,
+  LogOut,
   X,
   Eye,
-  ArrowRightLeft,
-  Flame,
-  Droplets,
-  Skull,
-  Sun,
-  Trees,
-  CircleDot
+  ArrowRightLeft
 } from 'lucide-react';
 import {
   BarChart,
@@ -62,9 +57,7 @@ import {
   YAxis,
   Tooltip as RechartsTooltip,
   ResponsiveContainer,
-  Cell,
-  PieChart,
-  Pie
+  Cell
 } from 'recharts';
 
 // ============================================================================
@@ -72,12 +65,12 @@ import {
 // ============================================================================
 
 const MANA_COLORS = [
-  { code: 'W', name: 'White', bg: 'bg-amber-100', text: 'text-amber-950', border: 'border-amber-300', hex: '#F8F6D8', accent: '#EAB308' },
-  { code: 'U', name: 'Blue', bg: 'bg-sky-500', text: 'text-white', border: 'border-sky-300', hex: '#0E68AB', accent: '#38BDF8' },
-  { code: 'B', name: 'Black', bg: 'bg-zinc-800', text: 'text-zinc-100', border: 'border-zinc-500', hex: '#6B21A8', accent: '#A855F7' },
-  { code: 'R', name: 'Red', bg: 'bg-rose-600', text: 'text-white', border: 'border-rose-400', hex: '#D3202A', accent: '#F43F5E' },
-  { code: 'G', name: 'Green', bg: 'bg-emerald-600', text: 'text-white', border: 'border-emerald-400', hex: '#00733E', accent: '#10B981' },
-  { code: 'C', name: 'Colorless', bg: 'bg-slate-400', text: 'text-slate-950', border: 'border-slate-300', hex: '#94A3B8', accent: '#CBD5E1' },
+  { code: 'W', name: 'White', hex: '#F8F6D8', accent: '#EAB308' },
+  { code: 'U', name: 'Blue', hex: '#0E68AB', accent: '#38BDF8' },
+  { code: 'B', name: 'Black', hex: '#6B21A8', accent: '#A855F7' },
+  { code: 'R', name: 'Red', hex: '#D3202A', accent: '#F43F5E' },
+  { code: 'G', name: 'Green', hex: '#00733E', accent: '#10B981' },
+  { code: 'C', name: 'Colorless', hex: '#94A3B8', accent: '#CBD5E1' },
 ];
 
 const CARD_TYPES = [
@@ -91,6 +84,12 @@ const CARD_TYPES = [
   'Land'
 ];
 
+const DECK_ZONES = [
+  { zone: 'commander', label: 'Commander' },
+  { zone: 'mainboard', label: 'Mainboard' },
+  { zone: 'sideboard', label: 'Sideboard' }
+];
+
 const BASIC_LAND_NAMES = new Set([
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
   'Snow-Covered Plains', 'Snow-Covered Island', 'Snow-Covered Swamp',
@@ -98,6 +97,46 @@ const BASIC_LAND_NAMES = new Set([
 ]);
 
 const FALLBACK_CARD_IMAGE = cardImageFallback;
+
+function useMediaQuery(query) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const update = () => setMatches(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, [query]);
+  return matches;
+}
+
+function RuleChecks({ checks = [] }) {
+  if (!checks.length) return <p className="note">No rule checks for this format yet.</p>;
+  return (
+    <ul className="rule-list">
+      {checks.map((check) => {
+        const status = check.status === 'pass' ? 'pass' : check.status === 'warn' ? 'warn' : 'fail';
+        const Icon = status === 'pass' ? CheckCircle2 : status === 'warn' ? AlertTriangle : XCircle;
+        return (
+          <li key={check.id} className={`rule-row is-${status}`}>
+            <Icon aria-hidden="true" />
+            <div>
+              <strong>{check.title}</strong>
+              <p>{check.detail}</p>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function cardSourceLabel(source) {
+  if (source === 'oracle-file') return 'Local Oracle snapshot (may be outdated)';
+  if (source === 'scryfall-live') return 'Scryfall API (retrieved live)';
+  if (source === 'scryfall-cache') return 'Scryfall API cache';
+  return 'Source unknown';
+}
 
 // Helper to extract front/back image URIs safely from Scryfall card objects
 function getCardImage(card, faceIndex = 0) {
@@ -692,6 +731,134 @@ const INITIAL_DECKS = [
   }
 ];
 
+const VERSION_COLORS = ['#fbbf24', '#38bdf8', '#c084fc', '#34d399', '#fb7185', '#fb923c', '#a3e635'];
+const versionColor = (index) => VERSION_COLORS[index % VERSION_COLORS.length];
+
+function VersionDiff({ before, after, showName = true }) {
+  const changes = getVersionChanges(before, after);
+  return (
+    <div className="mt-2 space-y-1">
+      {showName && changes.nameChanged && <p>Deck name: {before.name} → {after.name} (not restored)</p>}
+      {changes.formatChanged && <p>Format: {before.format} → {after.format}</p>}
+      {changes.cards.map((change) => (
+        <p key={JSON.stringify([change.name, change.zone])}>
+          {change.delta > 0 ? '+' : ''}{change.delta} {change.name} ({change.zone})
+        </p>
+      ))}
+      {!(showName && changes.nameChanged) && !changes.formatChanged && !changes.cards.length && <p>No changes.</p>}
+    </div>
+  );
+}
+
+function VersionHistory({ deck, label, setLabel, saving, onSave, onRestore, onUndo, onClose }) {
+  const [undoTarget, setUndoTarget] = useState(null);
+  const [undoing, setUndoing] = useState(false);
+  const [undoError, setUndoError] = useState('');
+  const versions = deck.versions || [];
+  const state = getSnapshotState(deck);
+  const graph = getVersionGraph(versions);
+  const width = graph.laneCount * 20 + 10;
+  return (
+    <>
+    <Modal title="Deck Versions" icon={RotateCcw} onClose={onClose} size="lg" closeLabel="Close deck versions">
+      <div className="cm-modal-body">
+        <div className="field-row">
+          <input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Version label (optional)" aria-label="Version label" className="cm-input" />
+          <button onClick={onSave} disabled={saving || Boolean(state.matching)} className="cm-btn cm-btn-primary">Snapshot</button>
+        </div>
+        {state.matching && <p className="note">{state.applied
+          ? 'No card or format changes since the applied version.'
+          : `The deck matches "${state.matching.label}". Restore it to mark it as applied.`}</p>}
+        {!state.applied && versions.length > 0 && !state.matching && (
+          <p className="note">No applied version recorded. A new snapshot will use the latest snapshot as its inferred parent.</p>
+        )}
+        {versions.length === 0 && <p className="note">No saved snapshots yet.</p>}
+        <div className="version-list">
+          {graph.nodes.map((node) => {
+            const { version } = node;
+            const parent = graph.byId.get(node.parentId)?.version;
+            const applied = version.id === deck.appliedVersionId;
+            const modified = applied && !versionMatchesDeck(version, deck);
+            return (
+              <div key={version.id} className="version-row">
+                <div aria-hidden="true" className="version-graph" style={{ width }}>
+                  {node.incoming.map((line) => (
+                    <span key={line.lane} className="absolute top-0" style={{ left: line.lane * 20 + 9, height: 22, width: 2, background: versionColor(line.color) }} />
+                  ))}
+                  <svg className="absolute left-0 bottom-0" style={{ top: 22, width, height: 'calc(100% - 22px)' }} viewBox={`0 0 ${width} 100`} preserveAspectRatio="none">
+                    {node.segments.map((line) => {
+                      const x = line.from * 20 + 10;
+                      const target = line.to * 20 + 10;
+                      return <path key={`${line.from}-${line.to}`} d={`M ${x} 0 C ${x} 45 ${target} 55 ${target} 100`} fill="none" stroke={versionColor(line.color)} strokeWidth="2" vectorEffect="non-scaling-stroke" />;
+                    })}
+                  </svg>
+                  <span className="absolute rounded-full border-2 border-slate-950" style={{ left: node.lane * 20 + 4, top: 16, width: 12, height: 12, background: versionColor(node.color), boxShadow: applied ? '0 0 0 2px white' : undefined }} />
+                </div>
+                <div className="version-card">
+                  <div className="version-head">
+                    <div>
+                      <strong>{version.label}</strong>
+                      {applied && <span className="ml-2 text-xs font-bold text-emerald-300">Applied</span>}
+                      {modified && <span className="ml-2 text-xs font-bold text-amber-300">Modified since snapshot</span>}
+                      <p className="note">{new Date(version.createdAt).toLocaleString()}</p>
+                    </div>
+                    <div className="btn-row">
+                      {applied && (
+                        <button
+                          onClick={() => { setUndoError(''); setUndoTarget({ versionId: version.id, parentId: parent.id, versionLabel: version.label, parentLabel: parent.label, inferred: node.inferred || version.parentInferred }); }}
+                          disabled={!parent}
+                          title={parent ? `Undo to ${parent.label}` : 'No parent snapshot is available'}
+                          className="cm-btn cm-btn-sm"
+                        >Undo</button>
+                      )}
+                      <button onClick={() => onRestore(version.id)} disabled={applied && !modified} className="cm-btn cm-btn-sm">Restore</button>
+                    </div>
+                  </div>
+                  {modified && (
+                    <details>
+                      <summary>Current changes</summary>
+                      <VersionDiff before={version} after={deck} showName={false} />
+                    </details>
+                  )}
+                  {parent ? (
+                    <details>
+                      <summary>Changes from {parent.label}{(node.inferred || version.parentInferred) ? ' (inferred)' : ''}</summary>
+                      <VersionDiff before={parent} after={version} />
+                    </details>
+                  ) : <p className="note mt-2">{node.missingParent ? 'Parent snapshot is no longer available.' : 'No earlier snapshot available for comparison.'}</p>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </Modal>
+      {undoTarget && (
+        <ConfirmModal
+          title="Undo version?"
+          message={`Restore "${undoTarget.parentLabel}" and undo "${undoTarget.versionLabel}"? The snapshot will remain in the graph. Current card and format changes will be replaced.${undoTarget.inferred ? ' This parent was inferred from older history.' : ''}`}
+          confirmLabel="Undo version"
+          busy={undoing}
+          error={undoError}
+          onClose={() => { if (!undoing) setUndoTarget(null); }}
+          onConfirm={async () => {
+            setUndoing(true);
+            setUndoError('');
+            try {
+              await onUndo(undoTarget);
+              setUndoTarget(null);
+            } catch (error) {
+              setUndoError(error.message);
+            } finally {
+              setUndoing(false);
+            }
+          }}
+        />
+      )}
+    </>
+  );
+}
+
 // ============================================================================
 // 4. MAIN APPLICATION COMPONENT
 // ============================================================================
@@ -709,7 +876,9 @@ export default function App() {
   const [route, setRoute] = useState(() => parseRoute(window.location.hash));
   useEffect(() => {
     const onHashChange = () => {
-      setRoute(parseRoute(window.location.hash));
+      const next = parseRoute(window.location.hash);
+      setRoute(next);
+      if (next.view === 'builder' && next.deckId) setActiveDeckId(next.deckId);
       window.scrollTo(0, 0);
     };
     window.addEventListener('hashchange', onHashChange);
@@ -794,7 +963,8 @@ export default function App() {
         if (cancelled) return;
         if (!Array.isArray(serverDecks)) throw new Error('Invalid deck list');
         setDecks(serverDecks);
-        setActiveDeckId(serverDecks[0]?.id || '');
+        const linkedDeckId = parseRoute(window.location.hash).deckId;
+        setActiveDeckId(serverDecks.find((deck) => deck.id === linkedDeckId)?.id || serverDecks[0]?.id || '');
       })
       .catch((error) => {
         if (!cancelled) {
@@ -823,6 +993,7 @@ export default function App() {
   const [showSeparatedStacks, setShowSeparatedStacks] = useState(false);
   const [miniFanIndices, setMiniFanIndices] = useState({});
   const [miniTouchStart, setMiniTouchStart] = useState(null);
+  const cardFanRef = useRef(null);
 
   const fanEntries = useMemo(
     () => activeDeck?.entries?.filter(({ zone }) => zone !== 'sideboard') || [],
@@ -865,26 +1036,47 @@ export default function App() {
   }, [fanIndex, fanEntries]);
 
   useEffect(() => {
-    if (!deckListScrollRef.current || !fanEntries[fanIndex]) return;
+    const list = deckListScrollRef.current;
+    if (!list || !fanEntries[fanIndex]) return;
     const activeEntry = fanEntries[fanIndex];
-    const activeRow = deckListScrollRef.current.querySelector(
+    const activeRow = list.querySelector(
       `[data-deck-card-id="${activeEntry.card.id}"]`
     );
-    activeRow?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (!activeRow) return;
+    const listRect = list.getBoundingClientRect();
+    const rowRect = activeRow.getBoundingClientRect();
+    const top = rowRect.top < listRect.top
+      ? rowRect.top - listRect.top
+      : Math.max(0, rowRect.bottom - listRect.bottom);
+    const left = rowRect.left < listRect.left
+      ? rowRect.left - listRect.left
+      : Math.max(0, rowRect.right - listRect.right);
+    if (top || left) list.scrollBy({ top, left, behavior: 'smooth' });
   }, [fanIndex, fanEntries]);
 
   // --- Card Search & Scryfall API State ---
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedColors, setSelectedColors] = useState([]);
   const [selectedType, setSelectedType] = useState('All');
+  const [priceCurrency, setPriceCurrency] = useState('usd');
+  const [minPrice, setMinPrice] = useState('');
+  const [maxPrice, setMaxPrice] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [isSearching, setIsSearching] = useState(false);
   const [searchSource, setSearchSource] = useState('Starter Cache (Ready)');
+  const [searchError, setSearchError] = useState('');
   const [cardFaceMap, setCardFaceMap] = useState({}); // cardId -> 0 | 1 for double-faced cards
   const [showCardBrowser, setShowCardBrowser] = useState(false);
   const [showInspector, setShowInspector] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
+  const isCompact = useMediaQuery('(max-width: 899px)');
+
+  useEffect(() => {
+    if (isCompact) setShowInspector(false);
+  }, [isCompact]);
   const [touchStart, setTouchStart] = useState(null);
   const deckListScrollRef = useRef(null);
+  const panelDragRef = useRef(null);
   const [panelWidths, setPanelWidths] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('arcane-panel-widths') || '{}');
@@ -900,6 +1092,41 @@ export default function App() {
   // --- Inspector & Workspace UI State ---
   const [inspectedCard, setInspectedCard] = useState(null);
   const [rightTab, setRightTab] = useState('analytics'); // 'analytics' | 'rules' | 'inspector'
+
+  useEffect(() => {
+    const fan = cardFanRef.current;
+    if (!fan) return;
+
+    const handleWheel = (event) => {
+      if (event.ctrlKey || !event.deltaY || !(event.target instanceof Element)) return;
+      const card = event.target.closest(showSeparatedStacks ? '.separated-card' : '.stack-card');
+      if (!card || !fan.contains(card)) return;
+
+      event.preventDefault();
+      if (Math.abs(event.deltaY) < 8) return;
+
+      if (showSeparatedStacks) {
+        const stackElement = card.closest('.card-type-stack');
+        const stack = cardTypeStacks[Number(stackElement?.dataset.stackIndex)];
+        if (!stack || stack.entries.length < 2) return;
+        const miniIndex = miniFanIndices[stack.label] || 0;
+        const nextIndex = event.deltaY > 0
+          ? (miniIndex + 1) % stack.entries.length
+          : (miniIndex - 1 + stack.entries.length) % stack.entries.length;
+        setMiniFanIndices((current) => ({ ...current, [stack.label]: nextIndex }));
+        setInspectedCard(stack.entries[nextIndex].card);
+      } else if (fanEntries.length) {
+        setFanIndex((current) =>
+          event.deltaY > 0
+            ? (current + 1) % fanEntries.length
+            : (current - 1 + fanEntries.length) % fanEntries.length
+        );
+      }
+    };
+
+    fan.addEventListener('wheel', handleWheel, { passive: false });
+    return () => fan.removeEventListener('wheel', handleWheel);
+  }, [showSeparatedStacks, cardTypeStacks, miniFanIndices, fanEntries]);
 
   useEffect(() => {
     try {
@@ -956,16 +1183,81 @@ export default function App() {
   const [showArchitectureModal, setShowArchitectureModal] = useState(false);
   const [showRulesPopup, setShowRulesPopup] = useState(false);
   const [showNewDeckModal, setShowNewDeckModal] = useState(false);
+  const [showCompareModal, setShowCompareModal] = useState(false);
+  const [showBudgetModal, setShowBudgetModal] = useState(false);
+  const [showVersionsModal, setShowVersionsModal] = useState(false);
+  const [compareDeckId, setCompareDeckId] = useState('');
+  const [compareDeckSource, setCompareDeckSource] = useState('private');
+  const [comparison, setComparison] = useState(null);
+  const compareRequestRef = useRef(null);
+  const [communitySearch, setCommunitySearch] = useState('');
+  const [communityPage, setCommunityPage] = useState(1);
+  const [communityOptions, setCommunityOptions] = useState(null);
+  const [communityOptionsError, setCommunityOptionsError] = useState('');
+  const [cardDeckPage, setCardDeckPage] = useState(1);
+  const [cardDecks, setCardDecks] = useState(null);
+  const [cardDecksError, setCardDecksError] = useState('');
+  const [budgetLimit, setBudgetLimit] = useState('');
+  const [budgetCurrency, setBudgetCurrency] = useState('USD');
+  const [versionLabel, setVersionLabel] = useState('');
+  const [snapshotSaving, setSnapshotSaving] = useState(false);
+  const [exportFormat, setExportFormat] = useState('arena');
   const [newDeckName, setNewDeckName] = useState('');
   const [newDeckFormat, setNewDeckFormat] = useState('commander');
+
+  useEffect(() => {
+    setCardDeckPage(1);
+  }, [inspectedCard?.name]);
+
+  useEffect(() => {
+    if (!showInspector || !inspectedCard?.name) return;
+    const controller = new AbortController();
+    setCardDecks(null);
+    setCardDecksError('');
+    const params = new URLSearchParams({ card: inspectedCard.name, page: String(cardDeckPage) });
+    communityFetch(`/api/community/decks?${params}`, { signal: controller.signal, profile })
+      .then(setCardDecks)
+      .catch((error) => { if (!controller.signal.aborted) setCardDecksError(error.message); });
+    return () => controller.abort();
+  }, [showInspector, inspectedCard?.name, cardDeckPage, profile, communityVersion]);
+
+  useEffect(() => {
+    if (!showCompareModal || compareDeckSource !== 'community') return;
+    const controller = new AbortController();
+    setCommunityOptions(null);
+    setCommunityOptionsError('');
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams({ q: communitySearch, page: String(communityPage) });
+      communityFetch(`/api/community/decks?${params}`, { signal: controller.signal, profile })
+        .then(setCommunityOptions)
+        .catch((error) => { if (!controller.signal.aborted) setCommunityOptionsError(error.message); });
+    }, 250);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [showCompareModal, compareDeckSource, communitySearch, communityPage, profile, communityVersion]);
+
+  useEffect(() => {
+    setCompareDeckId('');
+    setComparison(null);
+  }, [activeDeckId]);
+
+  useEffect(() => () => compareRequestRef.current?.abort(), [
+    activeDeckId, compareDeckId, compareDeckSource, showCompareModal
+  ]);
 
   // --- Playtest / Opening Hand Simulator State ---
   const [playtestLibrary, setPlaytestLibrary] = useState([]);
   const [playtestHand, setPlaytestHand] = useState([]);
   const [mulliganCount, setMulliganCount] = useState(0);
+  const [playtestBattlefield, setPlaytestBattlefield] = useState([]);
+  const [playtestGraveyard, setPlaytestGraveyard] = useState([]);
+  const [playtestExile, setPlaytestExile] = useState([]);
+  const [playtestTurn, setPlaytestTurn] = useState(1);
+  const [playtestMana, setPlaytestMana] = useState(0);
 
   // --- Import/Export State ---
   const [importText, setImportText] = useState('');
+  const [importMode, setImportMode] = useState('text');
+  const [importLink, setImportLink] = useState('');
   const [importError, setImportError] = useState('');
   const [copiedExport, setCopiedExport] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
@@ -975,18 +1267,47 @@ export default function App() {
     setToast({ message, type });
   }, []);
 
-  const resizePanel = useCallback((side, clientX) => {
-    const viewportWidth = window.innerWidth;
+  const resizePanel = useCallback((side, width) => {
     setPanelWidths((current) => {
-      const next =
-        side === 'left'
-          ? Math.max(240, Math.min(500, clientX))
-          : Math.max(240, Math.min(500, viewportWidth - clientX));
+      const next = Math.max(240, Math.min(500, width));
       const updated = { ...current, [side]: next };
       localStorage.setItem('arcane-panel-widths', JSON.stringify(updated));
       return updated;
     });
   }, []);
+
+  const startPanelDrag = (event, side) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    event.preventDefault();
+    panelDragRef.current = {
+      pointerId: event.pointerId,
+      side,
+      startX: event.clientX,
+      startWidth: event.currentTarget.parentElement.getBoundingClientRect().width
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const movePanelDrag = (event) => {
+    const drag = panelDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const delta = event.clientX - drag.startX;
+    const width = drag.startWidth + (drag.side === 'left' ? delta : -delta);
+    if (width < 160) {
+      panelDragRef.current = null;
+      event.currentTarget.releasePointerCapture(event.pointerId);
+      if (drag.side === 'left') setShowCardBrowser(false);
+      else setShowInspector(false);
+      return;
+    }
+    resizePanel(drag.side, width);
+  };
+
+  const endPanelDrag = (event) => {
+    if (panelDragRef.current?.pointerId === event.pointerId) {
+      panelDragRef.current = null;
+    }
+  };
 
   const repairCardImage = useCallback(async (card, event, faceIndex = 0) => {
     const imageElement = event.currentTarget;
@@ -1020,23 +1341,39 @@ export default function App() {
   // --- Live Scryfall Search Effect ---
   useEffect(() => {
     const trimmed = searchQuery.trim();
-    const hasFilters = selectedColors.length > 0 || selectedType !== 'All';
+    const hasPriceFilter = minPrice !== '' || maxPrice !== '';
+    const hasFilters = selectedColors.length > 0 || selectedType !== 'All' || hasPriceFilter;
+
+    const validPrice = (value) => /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/.test(value) && Number.isFinite(Number(value));
+    if ((minPrice !== '' && !validPrice(minPrice)) ||
+        (maxPrice !== '' && !validPrice(maxPrice)) ||
+        (minPrice !== '' && maxPrice !== '' && Number(minPrice) > Number(maxPrice))) {
+      setSearchResults([]);
+      setSearchSource('Invalid price range');
+      setSearchError('Enter non-negative prices with up to two decimal places. The minimum cannot exceed the maximum.');
+      setIsSearching(false);
+      return;
+    }
 
     // If no query and no filters, show preloaded iconic cards immediately
     if (!trimmed && !hasFilters) {
       setSearchResults(PRELOADED_CARDS);
       setSearchSource('Local Cache (29 Iconic Cards)');
+      setSearchError('');
       return;
     }
 
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       setIsSearching(true);
+      setSearchError('');
 
       // Build Scryfall syntax query
       const queryParts = ['game:paper'];
       if (trimmed) queryParts.push(trimmed);
       if (selectedType !== 'All') queryParts.push(`t:${selectedType.toLowerCase()}`);
+      if (minPrice !== '') queryParts.push(`${priceCurrency}>=${minPrice.startsWith('.') ? `0${minPrice}` : minPrice}`);
+      if (maxPrice !== '') queryParts.push(`${priceCurrency}<=${maxPrice.startsWith('.') ? `0${maxPrice}` : maxPrice}`);
       if (selectedColors.length > 0) {
         const colorStr = selectedColors.filter((c) => c !== 'C').join('');
         if (selectedColors.includes('C') && !colorStr) {
@@ -1061,6 +1398,8 @@ export default function App() {
           if (res.status === 429) {
             setSearchResults([]);
             setSearchSource('Scryfall rate limit reached');
+            const result = await res.json();
+            setSearchError(result.error || 'Scryfall is rate-limited. Please try again later.');
             setIsSearching(false);
             return;
           }
@@ -1068,11 +1407,18 @@ export default function App() {
         }
         const data = await res.json();
         setSearchResults((data.data || []).slice(0, 36));
-        setSearchSource(`Live Scryfall API (${data.total_cards || 0} matches)`);
+        const label = {
+          'scryfall-live': 'Scryfall live',
+          'server-cache': 'Scryfall cache',
+          'server-cache-stale': 'Scryfall cache (stale)',
+          'oracle-file': 'Local Oracle snapshot'
+        }[data.source] || 'Card source unknown';
+        setSearchSource(`${label} (${data.total_cards || 0} matches)`);
       } catch (err) {
         if (err.name === 'AbortError') return;
         setSearchResults([]);
         setSearchSource('Card API unavailable');
+        setSearchError('Could not search card data. Please try again.');
       } finally {
         setIsSearching(false);
       }
@@ -1082,13 +1428,13 @@ export default function App() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [searchQuery, selectedColors, selectedType]);
+  }, [searchQuery, selectedColors, selectedType, minPrice, maxPrice, priceCurrency]);
 
   // --- Deck Manipulation Actions ---
   const addCardToDeck = useCallback(
     (card, zone = 'mainboard') => {
       setInspectedCard(card);
-      setShowInspector(true);
+      if (!isCompact) setShowInspector(true);
       deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -1109,7 +1455,7 @@ export default function App() {
           : `Added 1x ${card.name} to ${zone === 'sideboard' ? 'Sideboard' : 'Mainboard'}`
       );
     },
-    [activeDeck.id, triggerToast, deckFetch]
+    [activeDeck.id, triggerToast, deckFetch, isCompact]
   );
 
   const changeCardQuantity = useCallback(
@@ -1279,6 +1625,11 @@ export default function App() {
       setPlaytestHand(result.hand);
       setPlaytestLibrary(result.library);
       setMulliganCount(result.mulliganCount);
+      setPlaytestBattlefield([]);
+      setPlaytestGraveyard([]);
+      setPlaytestExile([]);
+      setPlaytestTurn(1);
+      setPlaytestMana(0);
     },
     [activeDeck.id, deckFetch]
   );
@@ -1290,15 +1641,133 @@ export default function App() {
     setPlaytestLibrary(rest);
   };
 
+  const cloneActiveDeck = async () => {
+    if (!activeDeck.id) return;
+    const response = await deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}/clone`, { method: 'POST' });
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(`Could not clone deck: API returned ${response.status} ${response.statusText || 'without JSON'}. Restart the API server.`);
+    }
+    const clone = await response.json();
+    if (!response.ok) throw new Error(clone.error || 'Could not clone deck');
+    setDecks((current) => [...current, clone]);
+    setActiveDeckId(clone.id);
+    triggerToast(`Cloned deck as "${clone.name}"`);
+  };
+
+  const compareDecks = async (secondId) => {
+    if (!activeDeck.id || !secondId) return;
+    compareRequestRef.current?.abort();
+    const controller = new AbortController();
+    compareRequestRef.current = controller;
+    try {
+      const response = await deckFetch('/api/decks/compare', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(compareDeckSource === 'community'
+          ? { ids: [activeDeck.id], communityDeckId: secondId }
+          : { ids: [activeDeck.id, secondId] })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Could not compare decks');
+      if (!controller.signal.aborted) setComparison(result);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    }
+  };
+
+  const saveBudget = async () => {
+    if (!activeDeck.id) return;
+    const response = await deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'set-budget',
+        budget: { limit: budgetLimit, currency: budgetCurrency }
+      })
+    });
+    const view = await response.json();
+    if (!response.ok) throw new Error(view.error || 'Could not save budget');
+    setServerDeckView(view);
+    setDecks((current) => current.map((deck) => deck.id === view.deck.id ? view.deck : deck));
+    setShowBudgetModal(false);
+  };
+
+  const saveVersion = async () => {
+    if (!activeDeck.id || snapshotSaving) return;
+    setSnapshotSaving(true);
+    try {
+      const response = await deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'snapshot', name: versionLabel.trim() })
+      });
+      const view = await response.json();
+      if (!response.ok) throw new Error(view.error || 'Could not save version');
+      setServerDeckView(view);
+      setDecks((current) => current.map((deck) => deck.id === view.deck.id ? view.deck : deck));
+      setVersionLabel('');
+    } finally {
+      setSnapshotSaving(false);
+    }
+  };
+
+  const restoreVersion = async (versionId) => {
+    if (!activeDeck.id) return;
+    const response = await deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'restore-version', versionId })
+    });
+    const view = await response.json();
+    if (!response.ok) throw new Error(view.error || 'Could not restore version');
+    setServerDeckView(view);
+    setDecks((current) => current.map((deck) => deck.id === view.deck.id ? view.deck : deck));
+    triggerToast('Deck version restored');
+  };
+
+  const undoVersion = async ({ versionId, parentId }) => {
+    if (!activeDeck.id) throw new Error('No active deck selected');
+    const response = await deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'undo-version', versionId, parentVersionId: parentId })
+    });
+    const view = await response.json();
+    if (!response.ok) throw new Error(view.error || 'Could not undo version');
+    setServerDeckView(view);
+    setDecks((current) => current.map((deck) => deck.id === view.deck.id ? view.deck : deck));
+    triggerToast('Version undone');
+  };
+
   // --- MTG Arena Text Export & Import ---
-  const exportedArenaText = serverDeckView?.arenaExport || '';
+  const exportedArenaText = useMemo(() => {
+    if (exportFormat === 'mtgo') {
+      return (activeDeck.entries || []).map((entry) => `${entry.quantity} ${entry.card.name}`).join('\n');
+    }
+    if (exportFormat === 'csv') {
+      return [
+        'Quantity,Name,Set,Collector Number,Zone',
+        ...(activeDeck.entries || []).map((entry) =>
+          `${entry.quantity},"${String(entry.card.name).replaceAll('"', '""')}",${entry.card.set || ''},${entry.card.collector_number || ''},${entry.zone}`
+        )
+      ].join('\n');
+    }
+    if (exportFormat === 'moxfield') {
+      return (activeDeck.entries || []).map((entry) =>
+        `${entry.quantity} ${entry.card.name}${entry.card.set ? ` (${String(entry.card.set).toUpperCase()})` : ''}${entry.card.collector_number ? ` ${entry.card.collector_number}` : ''}`
+      ).join('\n');
+    }
+    return serverDeckView?.arenaExport || '';
+  }, [activeDeck.entries, exportFormat, serverDeckView?.arenaExport]);
 
   const handleCopyExport = async () => {
     try {
       await navigator.clipboard.writeText(exportedArenaText);
       setCopiedExport(true);
       setTimeout(() => setCopiedExport(false), 2000);
-      triggerToast('Decklist copied to clipboard in MTG Arena format!');
+      triggerToast(`Decklist copied in ${exportFormat.toUpperCase()} format!`);
     } catch (error) {
       console.warn('Could not copy decklist:', error);
       triggerToast('Could not copy the decklist. Select and copy the text instead.', 'warn');
@@ -1310,18 +1779,33 @@ export default function App() {
       setImportError('Enter a deck name in the New Deck view first.');
       return;
     }
-    if (!importText.trim()) {
+    if (importMode === 'text' && !importText.trim()) {
       setImportError('Enter a decklist to import.');
+      return;
+    }
+    if (importMode === 'link' && !importLink.trim()) {
+      setImportError('Enter a Moxfield or Archidekt deck link.');
       return;
     }
     const ownerId = profileRef.current?.id;
     setImportError('');
     setIsImporting(true);
     try {
+      let decklist = importText;
+      if (importMode === 'link') {
+        const linkResponse = await deckFetch('/api/decks/import-link', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: importLink })
+        });
+        const linkResult = await linkResponse.json();
+        if (!linkResponse.ok) throw new Error(linkResult.error || 'Could not load the deck link');
+        decklist = linkResult.text;
+      }
       const response = await deckFetch('/api/decks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newDeckName.trim(), format: newDeckFormat, decklist: importText })
+        body: JSON.stringify({ name: newDeckName.trim(), format: newDeckFormat, decklist })
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Import failed');
@@ -1332,7 +1816,13 @@ export default function App() {
       setShowNewDeckModal(false);
       setNewDeckName('');
       setImportText('');
-      triggerToast(`Imported deck "${result.name}"!`);
+      setImportLink('');
+      const usedSnapshot = result.entries.some((entry) => entry.card.card_data_source === 'oracle-file');
+      triggerToast(
+        usedSnapshot
+          ? `Imported "${result.name}" using the local Oracle snapshot for some cards; data may be outdated.`
+          : `Imported deck "${result.name}" using Scryfall data.`
+      );
     } catch (error) {
       setImportError(error.message || 'Could not import the deck text.');
     } finally {
@@ -1355,270 +1845,370 @@ export default function App() {
     }));
   };
 
+  const mobileTab = inCommunity
+    ? 'community'
+    : showInspector ? 'inspect' : showCardBrowser ? 'cards' : 'deck';
+
+  const goMobileTab = (tab) => {
+    setShowCardBrowser(tab === 'cards');
+    setShowInspector(tab === 'inspect');
+    if (tab === 'community') window.location.hash = '#/community';
+    else if (inCommunity) window.location.hash = '#/';
+  };
+
   return (
-    <div className="app-shell min-h-screen text-slate-100 flex flex-col font-sans selection:bg-amber-500/30 selection:text-amber-200">
-      {/* ================================================================== */}
-      {/* TOP NAVIGATION BAR                                                 */}
-      {/* ================================================================== */}
-      <header className="app-header sticky top-0 z-[45] px-4 py-2.5">
-        <div className="app-header-inner max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3 min-w-0">
-          {/* Minimal brand + primary navigation */}
-          <div className="app-header-brand flex items-center gap-3 min-w-0">
-            <a href="#/" className="flex items-center gap-3" aria-label="ArcaneForge home">
-              <div className="brand-mark w-9 h-9 rounded-full flex items-center justify-center">
-                <Sparkles className="w-4 h-4" />
-              </div>
-              <h1 className="brand-name text-base font-bold tracking-tight">
-                ArcaneForge
-              </h1>
+    <div className="app-shell">
+      <header className={`app-header${inCommunity ? '' : ' has-tools'}`}>
+        <div className="app-header-inner">
+          <a href="#/" className="app-brand" aria-label="ArcaneForge home">
+            <span className="brand-mark"><Sparkles className="w-4 h-4" /></span>
+            <h1 className="brand-name">ArcaneForge</h1>
+          </a>
+          <nav className="app-nav" aria-label="Primary">
+            <a
+              href="#/"
+              className={`cm-btn${!inCommunity ? ' cm-btn-active' : ''}`}
+              aria-label="Builder"
+              aria-current={!inCommunity ? 'page' : undefined}
+            >
+              <Hammer className="w-4 h-4" />
+              <span>Builder</span>
             </a>
-            <nav className="flex items-center gap-1.5 ml-1 sm:ml-3" aria-label="Primary">
-              <a
-                href="#/"
-                className={`app-icon-button ${!inCommunity ? 'is-active' : ''}`}
-                aria-label="Builder"
-                aria-current={!inCommunity ? 'page' : undefined}
-              >
-                <Hammer className="w-4 h-4" />
-                <span className="hidden sm:inline">Builder</span>
-              </a>
-              <a
-                href="#/community"
-                className={`app-icon-button ${inCommunity ? 'is-active' : ''}`}
-                aria-label="Community"
-                aria-current={inCommunity ? 'page' : undefined}
-              >
-                <Users className="w-4 h-4" />
-                <span className="hidden sm:inline">Community</span>
-              </a>
-            </nav>
-          </div>
-
-          {/* Deck actions */}
-          <div
-            className="app-header-actions flex flex-wrap items-center justify-end gap-2 min-w-0"
-            style={inCommunity ? { display: 'none' } : undefined}
-          >
-            <button
-              onClick={() => setShowCardBrowser((current) => !current)}
-              className={`app-icon-button ${showCardBrowser ? 'is-active' : ''}`}
-              title="Browse cards"
+            <a
+              href="#/community"
+              className={`cm-btn${inCommunity ? ' cm-btn-active' : ''}`}
+              aria-label="Community"
+              aria-current={inCommunity ? 'page' : undefined}
             >
-              <Search className="w-4 h-4" />
-              <span className="hidden sm:inline">Cards</span>
-            </button>
-            <button
-              onClick={() => setShowInspector((current) => !current)}
-              className={`app-icon-button ${showInspector ? 'is-active' : ''}`}
-              title="Inspect card"
-            >
-              <Eye className="w-4 h-4" />
-            </button>
-            <div className="deck-selector flex items-center rounded-lg p-1 min-w-0">
-              <Layers className="w-4 h-4 ml-2 mr-1.5 shrink-0" />
-              <select
-                value={activeDeck.id}
-                onChange={(e) => setActiveDeckId(e.target.value)}
-                className="bg-transparent text-sm font-semibold pr-5 py-1.5 focus:outline-none cursor-pointer max-w-[16rem] truncate"
-                aria-label="Select Active Deck"
+              <Users className="w-4 h-4" />
+              <span>Community</span>
+            </a>
+          </nav>
+
+          {!inCommunity && (
+            <div className="app-tools">
+              <button
+                type="button"
+                onClick={() => setShowCardBrowser((current) => !current)}
+                className={`cm-btn app-tool-panel${showCardBrowser ? ' cm-btn-active' : ''}`}
+                aria-pressed={showCardBrowser}
+                title="Browse cards"
               >
-                {decks.length === 0 && <option value="">{decksLoading ? 'Loading decks...' : 'No decks yet'}</option>}
-                {decks.map((d) => (
-                  <option key={d.id} value={d.id} className="bg-slate-900 text-slate-100">
-                    {d.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <button
-              onClick={() => setShowNewDeckModal(true)}
-              disabled={!profileReady || decksLoading}
-              className="app-icon-button"
-              title="New Deck"
-            >
-              <Plus className="w-4 h-4" />
-              <span className="hidden md:inline">New</span>
-            </button>
-
-          </div>
-
-          {/* Google account */}
-            <div className="app-header-account flex flex-wrap items-center justify-end gap-2 min-w-0">
-              {profile && (
-                <span
-                  className="cm-profile-chip"
-                  title="Your Google account name"
+                <Search className="w-4 h-4" />
+                <span className="app-tool-label">Cards</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowInspector((current) => !current)}
+                className={`cm-btn app-tool-panel${showInspector ? ' cm-btn-active' : ''}`}
+                aria-pressed={showInspector}
+                title="Inspect card"
+              >
+                <Eye className="w-4 h-4" />
+                <span className="app-tool-label">Inspector</span>
+              </button>
+              <label className="deck-select">
+                <Layers className="w-4 h-4" aria-hidden="true" />
+                <select
+                  value={activeDeck.id}
+                  onChange={(e) => setActiveDeckId(e.target.value)}
+                  aria-label="Select Active Deck"
                 >
-                  <span className="cm-avatar" aria-hidden="true">
-                    {profile.displayName.slice(0, 1).toUpperCase()}
-                  </span>
-                  <span className="truncate max-w-[9rem]">{profile.displayName}</span>
-                </span>
-              )}
-              {profile ? (
-                <button type="button" className="app-icon-button" onClick={signOut}>Sign out</button>
-              ) : (
-                <button type="button" className="app-icon-button" disabled={!profileReady} onClick={() => setNameDialog(true)}>Sign in</button>
-              )}
+                  {decks.length === 0 && <option value="">{decksLoading ? 'Loading decks...' : 'No decks yet'}</option>}
+                  {decks.map((d) => (
+                    <option key={d.id} value={d.id}>{d.name}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                onClick={() => setShowNewDeckModal(true)}
+                disabled={!profileReady || decksLoading}
+                className="cm-btn app-new-deck"
+                title="New Deck"
+              >
+                <Plus className="w-4 h-4" />
+                <span className="app-new-deck-label">New</span>
+              </button>
             </div>
+          )}
+
+          <div className="app-header-account">
+            {profile && (
+              <span className="cm-profile-chip" title="Your Google account name">
+                <span className="cm-avatar" aria-hidden="true">
+                  {profile.displayName.slice(0, 1).toUpperCase()}
+                </span>
+                <span className="truncate max-w-[9rem]">{profile.displayName}</span>
+              </span>
+            )}
+            {profile ? (
+              <button type="button" className="cm-btn" onClick={signOut} aria-label="Sign out" title="Sign out">
+                <LogOut className="w-4 h-4" />
+                <span className="app-account-label">Sign out</span>
+              </button>
+            ) : (
+              <button type="button" className="cm-btn" disabled={!profileReady} onClick={() => setNameDialog(true)} aria-label="Sign in" title="Sign in">
+                <LogIn className="w-4 h-4" />
+                <span className="app-account-label">Sign in</span>
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
-      {/* ================================================================== */}
-      {/* FLOATING TOAST NOTIFICATION                                        */}
-      {/* ================================================================== */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 max-w-sm animate-bounce">
-          <div
-            className={`flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-2xl border backdrop-blur-md text-xs font-semibold ${
-              toast.type === 'warn'
-                ? 'bg-amber-950/95 border-amber-500/50 text-amber-200'
-                : 'bg-slate-900/95 border-emerald-500/40 text-emerald-200'
-            }`}
-          >
-            {toast.type === 'warn' ? (
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            )}
-            <span>{toast.message}</span>
-          </div>
+        <div className={`toast${toast.type === 'warn' ? ' is-warn' : ''}`} role="status">
+          {toast.type === 'warn' ? (
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          )}
+          <span>{toast.message}</span>
         </div>
+      )}
+
+      {showCompareModal && (
+        <Modal title="Compare Decks" icon={ArrowRightLeft} onClose={() => setShowCompareModal(false)} size="lg" closeLabel="Close compare decks">
+          <div className="cm-modal-body">
+            <div className="cm-field">
+              <label htmlFor="compare-source">Compare with</label>
+              <select id="compare-source" value={compareDeckSource} onChange={(event) => {
+                setCompareDeckSource(event.target.value);
+                setCompareDeckId('');
+                setComparison(null);
+              }} className="cm-input">
+                <option value="private">My decks</option>
+                <option value="community">Community decks</option>
+              </select>
+            </div>
+            {compareDeckSource === 'private' ? (
+              <select aria-label="Deck to compare" value={compareDeckId} onChange={(event) => { setCompareDeckId(event.target.value); setComparison(null); }} className="cm-input">
+                <option value="">Choose a deck to compare...</option>
+                {decks.filter((deck) => deck.id !== activeDeck.id).map((deck) => <option key={deck.id} value={deck.id}>{deck.name}</option>)}
+              </select>
+            ) : (
+              <div className="pick-list">
+                <input aria-label="Search community decks" value={communitySearch} onChange={(event) => { setCommunitySearch(event.target.value); setCommunityPage(1); setCompareDeckId(''); setComparison(null); }} placeholder="Search community decks..." className="cm-input" />
+                {communityOptionsError ? <p role="alert" className="note is-warn">{communityOptionsError}</p> : !communityOptions ? <p role="status" className="note">Loading community decks...</p> : (
+                  <>
+                    {communityOptions.decks.map((deck) => (
+                      <label key={deck.id} className="pick-row">
+                        <input type="radio" name="compare-community-deck" checked={compareDeckId === deck.id} onChange={() => { setCompareDeckId(deck.id); setComparison(null); }} />
+                        <span>{deck.title} <span className="text-slate-400">by {deck.author.displayName} · {deck.format}</span></span>
+                      </label>
+                    ))}
+                    {!communityOptions.decks.length && <p className="note">No community decks found.</p>}
+                    <div className="pager">
+                      <button type="button" disabled={communityPage <= 1} onClick={() => setCommunityPage((page) => page - 1)} className="cm-btn cm-btn-sm">Previous</button>
+                      <span>Page {communityOptions.page} of {communityOptions.pages}</span>
+                      <button type="button" disabled={communityPage >= communityOptions.pages} onClick={() => setCommunityPage((page) => page + 1)} className="cm-btn cm-btn-sm">Next</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            <div className="btn-row">
+              <button type="button" onClick={() => compareDecks(compareDeckId).catch((error) => triggerToast(error.message, 'warn'))} disabled={!compareDeckId} className="cm-btn cm-btn-primary">Compare</button>
+            </div>
+            {comparison && (
+              <div className="compare-grid">
+                {comparison.decks.map(({ deck, analytics: stats }) => (
+                  <div key={deck.id} className="surface">
+                    <strong>{deck.name}</strong>
+                    <div className="stat-grid">
+                      <span>Cards: {deck.entries.reduce((sum, entry) => sum + entry.quantity, 0)}</span>
+                      <span>Avg CMC: {stats.avgCmc}</span>
+                      <span>USD: ${stats.totalUsd}</span>
+                      <span>EUR: €{stats.totalEur}</span>
+                    </div>
+                  </div>
+                ))}
+                <div className="surface is-wide">
+                  <strong>{comparison.overlap.sharedCount} shared cards</strong> · {comparison.overlap.overlapPercent}% unique-name overlap
+                  <p className="note mt-1">{comparison.overlap.shared.slice(0, 12).join(', ') || 'No shared cards'}</p>
+                </div>
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
+
+      {showBudgetModal && (
+        <Modal title="Deck Budget" icon={DollarSign} onClose={() => setShowBudgetModal(false)} size="sm" closeLabel="Close deck budget">
+          <div className="cm-modal-body">
+            <div className="field-row">
+              <input type="number" min="0" step="1" value={budgetLimit} onChange={(event) => setBudgetLimit(event.target.value)} placeholder="Budget limit" aria-label="Budget limit" className="cm-input" />
+              <select value={budgetCurrency} onChange={(event) => setBudgetCurrency(event.target.value)} aria-label="Budget currency" className="cm-input"><option>USD</option><option>EUR</option></select>
+            </div>
+            <p className="note">
+              Current deck: <strong>{budgetCurrency === 'EUR' ? `€${serverDeckView?.analytics?.totalEur || '0.00'}` : `$${serverDeckView?.analytics?.totalUsd || '0.00'}`}</strong>
+            </p>
+            <button type="button" onClick={() => saveBudget().catch((error) => triggerToast(error.message, 'warn'))} className="cm-btn cm-btn-primary cm-btn-block">Save Budget</button>
+          </div>
+        </Modal>
+      )}
+
+      {showRulesPopup && (
+        <Modal
+          title={`${activeDeck.format.toUpperCase()} Rules`}
+          subtitle={validation.overall === 'legal' ? 'This deck passes every check.' : 'Automated validation of this deck.'}
+          icon={ShieldCheck}
+          onClose={() => setShowRulesPopup(false)}
+          size="md"
+          closeLabel="Close rules"
+        >
+          <div className="cm-modal-body">
+            <RuleChecks checks={validation.checks} />
+          </div>
+        </Modal>
+      )}
+
+      {showVersionsModal && (
+        <VersionHistory
+          deck={activeDeck}
+          label={versionLabel}
+          setLabel={setVersionLabel}
+          saving={snapshotSaving}
+          onSave={() => saveVersion().catch((error) => triggerToast(error.message, 'warn'))}
+          onRestore={(id) => restoreVersion(id).catch((error) => triggerToast(error.message, 'warn'))}
+          onUndo={undoVersion}
+          onClose={() => setShowVersionsModal(false)}
+        />
       )}
 
       {/* ================================================================== */}
       {/* MAIN 3-COLUMN WORKSPACE                                            */}
       {/* ================================================================== */}
       <main
-        className="game-workspace flex-1 w-full mx-auto p-4 min-w-0"
+        className="game-workspace"
         style={{
           '--left-panel-width': `${showCardBrowser ? panelWidths.left : 0}px`,
           '--right-panel-width': `${showInspector ? panelWidths.right : 0}px`,
           ...(inCommunity ? { display: 'none' } : {})
         }}
       >
-        {!activeDeck.id ? (
-          <div className="game-table p-4 text-slate-300">
-            {decksLoading ? 'Loading decks...' : 'No decks yet. Create a new deck to get started.'}
-          </div>
-        ) : (<>
         {/* ---------------------------------------------------------------- */}
         {/* LEFT COLUMN (3 cols): LIVE SCRYFALL CARD SEARCH & FILTERS        */}
         {/* ---------------------------------------------------------------- */}
-        <section className={`card-browser ${showCardBrowser ? 'is-open' : ''}`}>
+        <section
+          className={`panel card-browser${showCardBrowser ? ' is-open' : ''}`}
+          aria-label="Card browser"
+        >
           <button
             type="button"
             className="panel-resize-handle panel-resize-handle-right"
-            onMouseDown={(event) => {
-              event.preventDefault();
-              const move = (moveEvent) =>
-                resizePanel('left', moveEvent.clientX);
-              const up = () => {
-                window.removeEventListener('mousemove', move);
-                window.removeEventListener('mouseup', up);
-              };
-              window.addEventListener('mousemove', move);
-              window.addEventListener('mouseup', up);
-            }}
+            onPointerDown={(event) => startPanelDrag(event, 'left')}
+            onPointerMove={movePanelDrag}
+            onPointerUp={endPanelDrag}
+            onPointerCancel={endPanelDrag}
+            onLostPointerCapture={endPanelDrag}
             aria-label="Resize card browser"
+            title="Drag to resize or close card browser"
           />
-          <div className="p-3.5 border-b border-slate-800 space-y-3 bg-slate-900/90 min-w-0 shrink-0">
-            <div className="flex items-center justify-between gap-2 min-w-0">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5 min-w-0">
-                <Search className="w-3.5 h-3.5 text-amber-400" />
-                Scryfall Card Database
-              </span>
-              <span className="text-[10px] text-slate-400 font-medium px-2 py-0.5 rounded bg-slate-800 shrink-0 max-w-[9rem] truncate">
-                {isSearching ? 'Querying API...' : searchSource}
-              </span>
-            </div>
+          <div className="panel-head">
+            <h2 className="panel-title"><Search className="w-4 h-4" />Cards</h2>
+            <span aria-live="polite" className="panel-status">
+              {isSearching ? 'Searching…' : searchSource}
+            </span>
+            <button type="button" className="cm-icon-btn" onClick={() => setShowCardBrowser(false)} aria-label="Close card browser" title="Close">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
 
-            {/* Search Input */}
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search cards (e.g. Niv-Mizzet, Counterspell, Dragon)..."
-                className="w-full bg-slate-950 border border-slate-700/80 focus:border-amber-400 rounded-xl pl-9 pr-8 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none transition"
-              />
-              {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            {/* WUBRG Mana Color Filters */}
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <span className="text-[11px] text-slate-400 font-medium">Mana Color Identity</span>
-                {selectedColors.length > 0 && (
+          <div className="browser-filters">
+            <div className="browser-search-row">
+              <div className="search-field">
+                <Search className="w-4 h-4" aria-hidden="true" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search cards (e.g. Sol Ring, Dragon)"
+                  aria-label="Search cards"
+                  className="cm-input"
+                />
+                {searchQuery && (
                   <button
-                    onClick={() => setSelectedColors([])}
-                    className="text-[10px] text-amber-400 hover:underline"
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="cm-icon-btn search-clear"
+                    aria-label="Clear search"
                   >
-                    Clear colors
+                    <X className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-6 gap-1.5">
-                {MANA_COLORS.map((mc) => {
-                  const active = selectedColors.includes(mc.code);
-                  return (
-                    <button
-                      key={mc.code}
-                      onClick={() => toggleColorFilter(mc.code)}
-                      title={`Filter by ${mc.name} (${mc.code})`}
-                      className={`py-1.5 rounded-lg font-extrabold text-xs border transition flex items-center justify-center gap-1 ${
-                        active
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-200 shadow-sm shadow-amber-500/20 scale-105'
-                          : 'bg-slate-950/90 border-slate-800 text-slate-400 hover:border-slate-700'
-                      }`}
-                    >
-                      <span
-                        className={`w-4 h-4 rounded-full inline-flex items-center justify-center text-[10px] border ${mc.bg} ${mc.text} ${mc.border}`}
-                      >
-                        {mc.code}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+              <button
+                type="button"
+                className={`cm-btn browser-filter-toggle${showFilters ? ' cm-btn-active' : ''}`}
+                onClick={() => setShowFilters((current) => !current)}
+                aria-expanded={showFilters}
+                aria-label="Toggle filters"
+              >
+                <SlidersHorizontal className="w-4 h-4" />
+                {(selectedColors.length > 0 || selectedType !== 'All' || minPrice !== '' || maxPrice !== '') && <span aria-hidden="true">•</span>}
+              </button>
             </div>
 
-            {/* Card Type Filter Pills */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-1 no-scrollbar">
-              {CARD_TYPES.map((type) => (
-                <button
-                  key={type}
-                  onClick={() => setSelectedType(type)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition ${
-                    selectedType === type
-                      ? 'bg-amber-500 text-slate-950 font-bold'
-                      : 'bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800'
-                  }`}
-                >
-                  {type}
-                </button>
-              ))}
+            <div className={`browser-filter-body${showFilters ? ' is-open' : ''}`}>
+              <div>
+                <div className="filter-label">
+                  <span>Color identity</span>
+                  {selectedColors.length > 0 && (
+                    <button type="button" onClick={() => setSelectedColors([])}>Clear</button>
+                  )}
+                </div>
+                <div className="mana-filters">
+                  {MANA_COLORS.map((mc) => {
+                    const active = selectedColors.includes(mc.code);
+                    return (
+                      <button
+                        type="button"
+                        key={mc.code}
+                        onClick={() => toggleColorFilter(mc.code)}
+                        title={`Filter by ${mc.name} (${mc.code})`}
+                        aria-pressed={active}
+                        className={`chip${active ? ' is-active' : ''}`}
+                      >
+                        <span className={`mana-dot mana-${mc.code}`}>{mc.code}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="chip-row no-scrollbar" role="group" aria-label="Card type">
+                {CARD_TYPES.map((type) => (
+                  <button
+                    type="button"
+                    key={type}
+                    onClick={() => setSelectedType(type)}
+                    aria-pressed={selectedType === type}
+                    className={`chip${selectedType === type ? ' is-active' : ''}`}
+                  >
+                    {type}
+                  </button>
+                ))}
+              </div>
+
+              <div className="price-filter">
+                <select id="card-price-currency" value={priceCurrency} onChange={(event) => setPriceCurrency(event.target.value)} aria-label="Price currency" className="cm-input">
+                  <option value="usd">USD</option>
+                  <option value="eur">EUR</option>
+                </select>
+                <input aria-label="Minimum card price" type="number" inputMode="decimal" min="0" step="0.01" placeholder="Min price" value={minPrice} onChange={(event) => setMinPrice(event.target.value)} className="cm-input" />
+                <input aria-label="Maximum card price" type="number" inputMode="decimal" min="0" step="0.01" placeholder="Max price" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)} className="cm-input" />
+              </div>
             </div>
           </div>
 
-          {/* Scrollable Card Results List */}
-          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
+          <div className="browser-results">
             {searchResults.length === 0 ? (
-              <div className="text-center py-12 px-4 text-slate-400 space-y-2">
-                <Search className="w-8 h-8 mx-auto text-slate-600" />
-                <p className="text-sm font-semibold text-slate-300">No Magic cards matched</p>
-                <p className="text-xs text-slate-500">
-                  Try searching for a card name like &ldquo;Sol Ring&rdquo;, &ldquo;Atraxa&rdquo;, or clear active color filters.
-                </p>
+              <div className="browser-empty">
+                <Search aria-hidden="true" />
+                <strong>{searchError || 'No Magic cards matched'}</strong>
+                {!searchError && <p>Try a card name like &ldquo;Sol Ring&rdquo; or &ldquo;Atraxa&rdquo;, or clear the active filters.</p>}
               </div>
             ) : (
               searchResults.map((card) => {
@@ -1635,41 +2225,34 @@ export default function App() {
                     key={card.id}
                     onClick={() => {
                       setInspectedCard(card);
-                      setShowInspector(true);
+                      if (!isCompact) setShowInspector(true);
                     }}
-                    className={`group flex gap-3 p-2 rounded-xl border transition cursor-pointer ${
-                      inspectedCard?.id === card.id
-                        ? 'bg-slate-800/90 border-amber-500/50'
-                        : 'bg-slate-950/60 hover:bg-slate-900 border-slate-800/80'
-                    }`}
+                    className={`result-card${inspectedCard?.id === card.id ? ' is-selected' : ''}`}
                   >
-                    {/* Card Thumbnail */}
-                    <div className="relative w-14 h-20 rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-slate-700/60">
+                    <div className="result-thumb">
                       <img
                         src={imgUrl}
                         alt={card.name}
                         loading="lazy"
                         onError={(e) => repairCardImage(card, e, faceIdx)}
-                        className="w-full h-full object-cover object-top group-hover:scale-105 transition duration-300"
                       />
                       {canFlip && (
                         <button
+                          type="button"
                           onClick={(e) => toggleCardFlip(card.id, e)}
                           title="Flip Double-Faced Card"
-                          className="absolute bottom-1 right-1 p-1 rounded-full bg-slate-950/85 text-amber-300 hover:bg-amber-500 hover:text-slate-950 transition"
+                          aria-label="Flip double-faced card"
+                          className="result-flip"
                         >
                           <RefreshCw className="w-3 h-3" />
                         </button>
                       )}
                     </div>
 
-                    {/* Card Details & Quick-Add Buttons */}
-                    <div className="flex-1 min-w-0 flex flex-col justify-between">
+                    <div className="result-info">
                       <div>
-                        <div className="flex items-start justify-between gap-1">
-                          <h4 className="text-xs font-bold text-slate-100 truncate">
-                            {card.name}
-                          </h4>
+                        <div className="result-title">
+                          <h4>{card.name}</h4>
                           <ManaCostBadges
                             manaCost={
                               card.mana_cost || card.card_faces?.[faceIdx]?.mana_cost
@@ -1677,33 +2260,36 @@ export default function App() {
                             size="sm"
                           />
                         </div>
-                        <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                          {card.type_line}
-                        </p>
+                        <p className="result-type">{card.type_line}</p>
                       </div>
 
-                      <div className="flex items-center justify-between gap-1 mt-2">
-                        <span className="text-[11px] font-semibold text-emerald-400">
-                          {card.prices?.eur
+                      <div className="result-foot">
+                        <span className="result-price">
+                          {(minPrice !== '' || maxPrice !== '')
+                            ? (card.prices?.[priceCurrency] != null ? `${priceCurrency === 'eur' ? '€' : '$'}${card.prices[priceCurrency]}` : '—')
+                            : card.prices?.eur
                             ? `€${card.prices.eur}`
                             : card.prices?.usd
                             ? `$${card.prices.usd}`
                             : '—'}
                         </span>
 
-                        <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                        {activeDeck.id && <div className="result-actions" onClick={(e) => e.stopPropagation()}>
                           <button
+                            type="button"
                             onClick={() => addCardToDeck(card, 'mainboard')}
-                            className="inline-flex w-[68px] h-[26px] items-center justify-center whitespace-nowrap shrink-0 px-1 leading-none rounded-md bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 text-[10px] font-bold border border-amber-500/30 transition"
+                            className="cm-btn cm-btn-sm cm-btn-primary"
                             title="Add to Mainboard"
                           >
-                            + Main
+                            <Plus className="w-3 h-3" />
+                            Main
                           </button>
 
                           {activeDeck.format === 'commander' && isLegendary ? (
                             <button
+                              type="button"
                               onClick={() => addCardToDeck(card, 'commander')}
-                              className="inline-flex w-[62px] h-[26px] items-center justify-center whitespace-nowrap shrink-0 px-1 leading-none rounded-md bg-violet-500/20 hover:bg-violet-500 text-violet-300 hover:text-white text-[10px] font-bold border border-violet-500/30 transition"
+                              className="cm-btn cm-btn-sm"
                               title="Set as Deck Commander"
                             >
                               <Crown className="w-3 h-3" />
@@ -1711,14 +2297,16 @@ export default function App() {
                             </button>
                           ) : (
                             <button
+                              type="button"
                               onClick={() => addCardToDeck(card, 'sideboard')}
-                              className="px-1.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold border border-slate-700 transition"
+                              className="cm-btn cm-btn-sm"
                               title="Add to Sideboard"
                             >
-                              + Side
+                              <Plus className="w-3 h-3" />
+                              Side
                             </button>
                           )}
-                        </div>
+                        </div>}
                       </div>
                     </div>
                   </div>
@@ -1731,162 +2319,157 @@ export default function App() {
         {/* ---------------------------------------------------------------- */}
         {/* CENTER WORKSPACE (6 cols): DECK HEADER, STATUS & VISUAL STACKS   */}
         {/* ---------------------------------------------------------------- */}
-        <section className="game-table min-w-0 flex flex-col gap-4">
-          {/* Deck Header Card */}
-          <div className="deck-header-card bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950/40 border border-slate-800 rounded-2xl p-4 shadow-xl">
-            <div className="deck-header-row flex flex-wrap items-start justify-between gap-3">
-              <div className="deck-name-block space-y-1 flex-1 min-w-[220px]">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <input
-                    type="text"
-                    value={activeDeck.name}
-                    onChange={(e) =>
-                       setDecks((current) =>
-                         current.map((deck) =>
-                           deck.id === activeDeck.id ? { ...deck, name: e.target.value } : deck
-                         )
-                       )
-                    }
-                    onBlur={(e) => {
-                       if (!activeDeck.id) return;
-                       deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
-                         method: 'PATCH',
-                         headers: { 'Content-Type': 'application/json' },
-                         body: JSON.stringify({ action: 'set-name', name: e.target.value })
-                       });
-                    }}
-                    className="bg-transparent text-lg sm:text-xl font-extrabold text-slate-100 focus:outline-none focus:ring-1 focus:ring-amber-400/50 rounded px-1 -ml-1"
-                    aria-label="Deck Name"
-                  />
-                </div>
-              </div>
-
-              {/* Format Selector & View Mode Toggle */}
-              <div className="deck-header-controls flex items-center gap-2 flex-wrap">
-                <div className="format-selector inline-flex rounded-xl bg-slate-950 p-1 border border-slate-800">
-                  {['commander', 'modern', 'standard'].map((fmt) => (
-                    <button
-                      key={fmt}
-                      onClick={() => handleFormatChange(fmt)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold uppercase tracking-wide transition ${
-                        activeDeck.format === fmt
-                          ? 'bg-amber-500 text-slate-950 shadow'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {fmt}
-                    </button>
-                  ))}
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      startNewOpeningHand(0);
-                      setShowPlaytestModal(true);
-                    }}
-                    className="app-icon-button"
-                    title="Test Hand"
-                  >
-                    <Shuffle className="w-4 h-4" />
-                    <span className="hidden md:inline">Test</span>
-                  </button>
-
+        {!activeDeck.id ? (
+          <div className="empty-deck-message p-4 text-slate-300">
+            {decksLoading ? 'Loading decks...' : 'No decks yet. Create a new deck to get started.'}
+          </div>
+        ) : (
+        <section className="game-table">
+          <div className="deck-hero">
+            <div className="deck-hero-top">
+              <input
+                type="text"
+                value={activeDeck.name}
+                onChange={(e) =>
+                   setDecks((current) =>
+                     current.map((deck) =>
+                       deck.id === activeDeck.id ? { ...deck, name: e.target.value } : deck
+                     )
+                   )
+                }
+                onBlur={(e) => {
+                   if (!activeDeck.id) return;
+                   deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, {
+                     method: 'PATCH',
+                     headers: { 'Content-Type': 'application/json' },
+                     body: JSON.stringify({ action: 'set-name', name: e.target.value })
+                   });
+                }}
+                className="deck-name-input"
+                aria-label="Deck Name"
+              />
+              <div className="segmented format-selector" role="group" aria-label="Deck format">
+                {['commander', 'modern', 'standard'].map((fmt) => (
                   <button
                     type="button"
-                    onClick={() => setShowSeparatedStacks((current) => !current)}
-                    className={`app-icon-button ${showSeparatedStacks ? 'is-active' : ''}`}
-                    title={showSeparatedStacks ? 'Show one card stack' : 'Arrange cards by type'}
-                    aria-pressed={showSeparatedStacks}
+                    key={fmt}
+                    onClick={() => handleFormatChange(fmt)}
+                    aria-pressed={activeDeck.format === fmt}
+                    className={`segmented-item${activeDeck.format === fmt ? ' is-active' : ''}`}
                   >
-                    <LayoutGrid className="w-4 h-4" />
-                    <span className="hidden md:inline">
-                      {showSeparatedStacks ? 'Single stack' : 'Stacks'}
-                    </span>
+                    {fmt}
                   </button>
-
-                  <button
-                    onClick={() => openPostDialog()}
-                    className="app-icon-button"
-                    title="Share this deck with the community"
-                  >
-                    <Share2 className="w-4 h-4" />
-                    <span className="hidden md:inline">Share</span>
-                  </button>
-                </div>
-
+                ))}
               </div>
             </div>
 
-            {/* Live KPI Strip + Legality Status Banner */}
-            <div className="mt-4 pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
-              {/* Legality Badge */}
+            <div className="deck-actions" role="group" aria-label="Current deck actions">
               <button
-                onClick={() => setShowRulesPopup((open) => !open)}
-                aria-expanded={showRulesPopup}
-                className={`deck-rule-status inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                type="button"
+                onClick={() => {
+                  startNewOpeningHand(0);
+                  setShowPlaytestModal(true);
+                }}
+                className="cm-btn"
+                title="Test Hand"
+              >
+                <Shuffle className="w-4 h-4" /> <span>Test hand</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSeparatedStacks((current) => !current)}
+                className={`cm-btn${showSeparatedStacks ? ' cm-btn-active' : ''}`}
+                title={showSeparatedStacks ? 'Show one card stack' : 'Arrange cards by type'}
+                aria-pressed={showSeparatedStacks}
+              >
+                <LayoutGrid className="w-4 h-4" /> <span>{showSeparatedStacks ? 'Single stack' : 'Stacks'}</span>
+              </button>
+              <button type="button" onClick={() => openPostDialog()} className="cm-btn" title="Share this deck with the community">
+                <Share2 className="w-4 h-4" /> <span>Share</span>
+              </button>
+              <button type="button" onClick={() => cloneActiveDeck().catch((error) => triggerToast(error.message, 'warn'))} className="cm-btn" title="Clone deck">
+                <Copy className="w-4 h-4" /> <span>Clone</span>
+              </button>
+              <button type="button" onClick={() => setShowCompareModal(true)} className="cm-btn" title="Compare decks">
+                <ArrowRightLeft className="w-4 h-4" /> <span>Compare</span>
+              </button>
+              <button type="button" onClick={() => {
+                setBudgetLimit(activeDeck.budget?.limit || '');
+                setBudgetCurrency(activeDeck.budget?.currency || 'USD');
+                setShowBudgetModal(true);
+              }} className="cm-btn" title="Set budget">
+                <DollarSign className="w-4 h-4" /> <span>Budget</span>
+              </button>
+              <button type="button" onClick={() => setShowVersionsModal(true)} className="cm-btn" title="Deck versions">
+                <RotateCcw className="w-4 h-4" /> <span>Versions</span>
+              </button>
+            </div>
+
+            <div className="deck-hero-status">
+              <button
+                type="button"
+                onClick={() => setShowRulesPopup(true)}
+                className={`rule-chip ${
                   validation.overall === 'legal'
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    ? 'is-legal'
                     : validation.overall === 'incomplete'
-                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                    : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                    ? 'is-incomplete'
+                    : 'is-illegal'
                 }`}
               >
                 {validation.overall === 'legal' ? (
-                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  <ShieldCheck className="w-4 h-4" />
                 ) : (
-                  <ShieldAlert className="w-4 h-4 text-rose-400" />
+                  <ShieldAlert className="w-4 h-4" />
                 )}
                 <span>
                   {validation.overall === 'legal'
                     ? `${activeDeck.format.toUpperCase()} LEGAL`
                     : validation.overall === 'incomplete'
                     ? 'DECK INCOMPLETE'
-                    : 'RULE VIOLATION DETECTED'}
+                    : 'RULE VIOLATION'}
                 </span>
                 <ChevronRight className="w-3.5 h-3.5 opacity-70" />
               </button>
 
-              {/* Key Deck Stats */}
-              <div className="flex items-center gap-4 text-xs flex-wrap">
+              <dl className="deck-stats">
                 <div>
-                  <span className="text-slate-400">Mainboard: </span>
-                  <span className="font-extrabold text-slate-100">
+                  <dt>Mainboard</dt>
+                  <dd>
                     {activeDeck.format === 'commander'
                       ? `${validation.counts.totalMainAndCommander} / 100`
                       : `${validation.counts.mainCount} / 60`}
-                  </span>
+                  </dd>
                 </div>
-
                 {activeDeck.format !== 'commander' && (
                   <div>
-                    <span className="text-slate-400">Sideboard: </span>
-                    <span className="font-extrabold text-slate-100">
-                      {validation.counts.sideCount} / 15
-                    </span>
+                    <dt>Sideboard</dt>
+                    <dd>{validation.counts.sideCount} / 15</dd>
                   </div>
                 )}
-
                 <div>
-                  <span className="text-slate-400">Avg CMC: </span>
-                  <span className="font-extrabold text-amber-300">{analytics.avgCmc}</span>
+                  <dt>Avg CMC</dt>
+                  <dd>{analytics.avgCmc}</dd>
                 </div>
-
-                <div className="flex items-center gap-2 bg-slate-950/90 px-2.5 py-1 rounded-lg border border-slate-800">
-                  <span className="text-emerald-400 font-bold">€{analytics.totalEur}</span>
-                  <span className="text-slate-600">|</span>
-                  <span className="text-sky-400 font-bold">${analytics.totalUsd}</span>
+                <div>
+                  <dt>Value</dt>
+                  <dd>
+                    <span className="price-tag is-eur">€{analytics.totalEur}</span>{' '}
+                    <span className="price-tag is-usd">${analytics.totalUsd}</span>
+                  </dd>
                 </div>
+              </dl>
 
-                {activeDeck.format === 'commander' && (
-                  <button
-                    onClick={handleInjectDemoViolation}
-                    className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 transition"
-                    title="Inject an off-color Black card (Demonic Tutor) to test the live Rules Engine!"
-                  >
-                    Test Rule Alert
-                  </button>
-                )}
-              </div>
+              {activeDeck.format === 'commander' && (
+                <button
+                  type="button"
+                  onClick={handleInjectDemoViolation}
+                  className="cm-btn cm-btn-sm cm-btn-danger-ghost"
+                  title="Inject an off-color Black card (Demonic Tutor) to test the live Rules Engine!"
+                >
+                  Test Rule Alert
+                </button>
+              )}
             </div>
           </div>
 
@@ -1920,6 +2503,7 @@ export default function App() {
             <div className="deck-analytics-section deck-analytics-colors">
               <span className="deck-analytics-label">Identity</span>
               <div className="mini-colors">
+                {analytics.colorPieData.length === 0 && <span className="note">Colorless</span>}
                 {analytics.colorPieData.map((item) => (
                   <div
                     className="mini-color"
@@ -1950,69 +2534,11 @@ export default function App() {
 
           </div>
 
-          {showRulesPopup && (
-            <div
-              className="rules-popup"
-              role="dialog"
-              aria-label="Rules validation"
-              ref={(popup) => {
-                if (!popup || window.innerWidth <= 800) return;
-                const anchor = document.querySelector('.deck-rule-status');
-                if (!anchor) return;
-                const rect = anchor.getBoundingClientRect();
-                const width = Math.min(420, window.innerWidth - 24);
-                const left = Math.max(
-                  12,
-                  Math.min(rect.right - width, window.innerWidth - width - 12)
-                );
-                const desiredTop = rect.bottom + 8;
-                const height = Math.min(
-                  360,
-                  Math.max(180, window.innerHeight - desiredTop - 12)
-                );
-                popup.style.left = `${left}px`;
-                popup.style.right = 'auto';
-                popup.style.top = `${desiredTop}px`;
-                popup.style.bottom = 'auto';
-                popup.style.width = `${width}px`;
-                popup.style.height = `${height}px`;
-                popup.style.maxHeight = `${height}px`;
-                popup.style.transform = 'none';
-              }}
-            >
-              <div className="rules-popup-header">
-                <strong>{activeDeck.format.toUpperCase()} Rules</strong>
-                <button
-                  type="button"
-                  onClick={() => setShowRulesPopup(false)}
-                  aria-label="Close rules"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-              <div className="rules-popup-list">
-                {validation.checks.map((check) => (
-                  <div className={`rules-popup-row is-${check.status}`} key={check.id}>
-                    <span className="rules-popup-icon" aria-hidden="true">
-                      {check.status === 'pass'
-                        ? '✅'
-                        : check.status === 'warn'
-                        ? '🟡'
-                        : '❌'}
-                    </span>
-                    <div>
-                      <strong>{check.title}</strong>
-                      <p>{check.detail}</p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
+          <div className="deck-stage">
           {/* Card stack */}
           <div
-              className={`card-fan ${showSeparatedStacks ? 'is-separated' : ''}`}
+              ref={cardFanRef}
+              className={`card-fan${showSeparatedStacks ? ' is-separated' : ''}`}
               aria-label="Cards in the deck"
               onTouchStart={(event) => {
                 const touch = event.touches[0];
@@ -2026,28 +2552,9 @@ export default function App() {
                 const deltaY = touch.clientY - touchStart.y;
                 setTouchStart(null);
 
-                if (Math.abs(deltaX) < 38 && Math.abs(deltaY) < 38) return;
-
-                if (Math.abs(deltaX) >= Math.abs(deltaY)) {
-                  setFanIndex((current) =>
-                    deltaX < 0
-                      ? (current + 1) % fanEntries.length
-                      : (current - 1 + fanEntries.length) % fanEntries.length
-                  );
-                } else {
-                  setFanIndex((current) =>
-                    deltaY < 0
-                      ? (current + 1) % fanEntries.length
-                      : (current - 1 + fanEntries.length) % fanEntries.length
-                  );
-                }
-              }}
-              onWheel={(event) => {
-                if (showSeparatedStacks) return;
-                if (!fanEntries.length) return;
-                if (Math.abs(event.deltaY) < 8) return;
+                if (Math.abs(deltaX) < 38 || Math.abs(deltaX) < Math.abs(deltaY)) return;
                 setFanIndex((current) =>
-                  event.deltaY > 0
+                  deltaX < 0
                     ? (current + 1) % fanEntries.length
                     : (current - 1 + fanEntries.length) % fanEntries.length
                 );
@@ -2061,21 +2568,8 @@ export default function App() {
                         className="card-type-stack"
                         key={stack.label}
                         style={{ '--stack-index': stackIndex }}
+                        data-stack-index={stackIndex}
                         aria-label={`${stack.label}, ${stack.count} cards`}
-                        onWheel={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          if (stack.entries.length < 2 || Math.abs(event.deltaY) < 8) return;
-                          const miniIndex = miniFanIndices[stack.label] || 0;
-                          const nextIndex = event.deltaY > 0
-                            ? (miniIndex + 1) % stack.entries.length
-                            : (miniIndex - 1 + stack.entries.length) % stack.entries.length;
-                          setMiniFanIndices((current) => ({
-                            ...current,
-                            [stack.label]: nextIndex
-                          }));
-                          setInspectedCard(stack.entries[nextIndex].card);
-                        }}
                         onTouchStart={(event) => {
                           const touch = event.touches[0];
                           setMiniTouchStart({ x: touch.clientX, y: touch.clientY, label: stack.label });
@@ -2086,11 +2580,9 @@ export default function App() {
                           const deltaX = touch.clientX - miniTouchStart.x;
                           const deltaY = touch.clientY - miniTouchStart.y;
                           setMiniTouchStart(null);
-                          if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) < 38) return;
+                          if (Math.abs(deltaX) < 38 || Math.abs(deltaX) < Math.abs(deltaY)) return;
                           const miniIndex = miniFanIndices[stack.label] || 0;
-                          const forward = Math.abs(deltaX) >= Math.abs(deltaY)
-                            ? deltaX < 0
-                            : deltaY < 0;
+                          const forward = deltaX < 0;
                           const nextIndex = forward
                             ? (miniIndex + 1) % stack.entries.length
                             : (miniIndex - 1 + stack.entries.length) % stack.entries.length;
@@ -2134,7 +2626,7 @@ export default function App() {
                                     ))
                                   );
                                   setInspectedCard(entry.card);
-                                  setShowInspector(true);
+                                  if (!isCompact) setShowInspector(true);
                                 }}
                                 title={`${entry.card.name} — ${entry.quantity}×`}
                               >
@@ -2205,6 +2697,13 @@ export default function App() {
                         onClick={() => {
                           setFanIndex(index);
                           setInspectedCard(card);
+                          if (isCompact) {
+                            if (offset === 0) {
+                              setShowCardBrowser(false);
+                              setShowInspector(true);
+                            }
+                            return;
+                          }
                           setShowInspector((open) =>
                             inspectedCard?.id === card.id ? !open : true
                           );
@@ -2232,69 +2731,155 @@ export default function App() {
                   })}
 
                   <div className="stack-status">
-                    <span>{fanIndex + 1}</span>
-                    <span className="stack-status-divider" />
-                    <span>{fanEntries.length}</span>
+                    <button
+                      type="button"
+                      onClick={() => setFanIndex((current) => (current - 1 + fanEntries.length) % fanEntries.length)}
+                      aria-label="Previous card"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="stack-status-count">{fanIndex + 1} / {fanEntries.length}</span>
+                    <button
+                      type="button"
+                      onClick={() => setFanIndex((current) => (current + 1) % fanEntries.length)}
+                      aria-label="Next card"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
                   </div>
                 </>
               ) : (
                 <div className="empty-table">No cards on the table</div>
               )}
             </div>
+
+          <aside className="deck-table-panel" aria-label="Deck card table">
+            <div className="deck-list-header">
+              <span>Deck list</span>
+              <strong>{activeDeck.entries.reduce((sum, entry) => sum + entry.quantity, 0)}</strong>
+            </div>
+            <div className="deck-list-scroll" ref={deckListScrollRef}>
+              {activeDeck.entries.length === 0 && (
+                <p className="note p-3">Your deck is empty. Open the card browser to add cards.</p>
+              )}
+              {DECK_ZONES.map(({ zone: groupZone, label }) => {
+                const rows = activeDeck.entries.filter((entry) => entry.zone === groupZone);
+                if (!rows.length) return null;
+                return (
+                  <div key={groupZone}>
+                    <div className="deck-list-group">
+                      <span>{label}</span>
+                      <span>{rows.reduce((sum, entry) => sum + entry.quantity, 0)}</span>
+                    </div>
+                    {rows.map(({ card, quantity, zone }) => (
+                      <div
+                        key={`${zone}-${card.id}-${card.name}`}
+                        data-deck-card-id={card.id}
+                        className={`deck-list-row${inspectedCard?.id === card.id ? ' is-selected' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="deck-list-main"
+                          onClick={() => {
+                            setInspectedCard(card);
+                            if (!isCompact) setShowInspector(true);
+                            setFanIndex(
+                              Math.max(
+                                0,
+                                fanEntries.findIndex(
+                                  (entry) =>
+                                    entry.card.id === card.id &&
+                                    entry.card.name === card.name
+                                )
+                              )
+                            );
+                          }}
+                        >
+                          <img
+                            src={getCardImage(card, cardFaceMap[card.id] || 0)}
+                            alt=""
+                            onError={(event) =>
+                              repairCardImage(card, event, cardFaceMap[card.id] || 0)
+                            }
+                          />
+                          <span className="deck-list-text">
+                            <span className="deck-list-name">{card.name}</span>
+                            <ManaCostBadges manaCost={card.mana_cost} size="sm" />
+                          </span>
+                        </button>
+                        {zone === 'commander' ? (
+                          <span className="qty-fixed" title="Commander"><Crown className="w-3.5 h-3.5" />Cmdr</span>
+                        ) : (
+                          <div className="qty-stepper" role="group" aria-label={`Quantity of ${card.name}`}>
+                            <button
+                              type="button"
+                              onClick={() => changeCardQuantity(card.name, zone, -1)}
+                              aria-label={quantity > 1 ? `Remove one ${card.name}` : `Remove ${card.name} from deck`}
+                              title={quantity > 1 ? 'Remove one' : 'Remove from deck'}
+                            >
+                              {quantity > 1 ? <Minus className="w-3.5 h-3.5" /> : <Trash2 className="w-3.5 h-3.5" />}
+                            </button>
+                            <span aria-live="polite">{quantity}</span>
+                            <button
+                              type="button"
+                              onClick={() => changeCardQuantity(card.name, zone, 1)}
+                              aria-label={`Add one ${card.name}`}
+                              title="Add one"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          </aside>
+          </div>
         </section>
+        )}
 
         {/* ---------------------------------------------------------------- */}
         {/* RIGHT PANEL (3 cols): CARD INSPECTOR, ANALYTICS & RULES CHECKLIST */}
         {/* ---------------------------------------------------------------- */}
-        <aside className={`card-inspector ${showInspector ? 'is-open' : ''}`}>
+        <aside className={`panel card-inspector${showInspector ? ' is-open' : ''}`} aria-label="Card inspector">
           <button
             type="button"
             className="panel-resize-handle panel-resize-handle-left"
-            onMouseDown={(event) => {
-              event.preventDefault();
-              const move = (moveEvent) =>
-                resizePanel('right', moveEvent.clientX);
-              const up = () => {
-                window.removeEventListener('mousemove', move);
-                window.removeEventListener('mouseup', up);
-              };
-              window.addEventListener('mousemove', move);
-              window.addEventListener('mouseup', up);
-            }}
+            onPointerDown={(event) => startPanelDrag(event, 'right')}
+            onPointerMove={movePanelDrag}
+            onPointerUp={endPanelDrag}
+            onPointerCancel={endPanelDrag}
+            onLostPointerCapture={endPanelDrag}
             aria-label="Resize card inspector"
+            title="Drag to resize or close card inspector"
           />
-          {/* Card Inspector Spotlight */}
-          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3.5 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowInspector(false)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
-                  title="Close card inspector"
-                  aria-label="Close card inspector"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                  <Eye className="w-3.5 h-3.5 text-amber-400" />
-                  Card Inspector
-                </span>
-              </div>
-              {isDoubleFaced(inspectedCard) && (
-                <button
-                  onClick={() => toggleCardFlip(inspectedCard.id)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[11px] font-bold"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  Flip Card
-                </button>
-              )}
-            </div>
+          <div className="panel-head">
+            <h2 className="panel-title"><Eye className="w-4 h-4" />Inspector</h2>
+            <span className="panel-head-spacer" />
+            {isDoubleFaced(inspectedCard) && (
+              <button type="button" onClick={() => toggleCardFlip(inspectedCard.id)} className="cm-btn cm-btn-sm">
+                <RefreshCw className="w-3 h-3" />
+                Flip
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowInspector(false)}
+              className="cm-icon-btn"
+              title="Close card inspector"
+              aria-label="Close card inspector"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
 
-            {inspectedCard && (
-              <div className="space-y-3">
-                <div className="relative mx-auto w-48 sm:w-52 rounded-xl overflow-hidden shadow-2xl border border-slate-700/80">
+          <div className="panel-body">
+            {inspectedCard ? (
+              <>
+                <div className="inspector-card-image">
                   <img
                     src={getCardImage(
                       inspectedCard,
@@ -2308,261 +2893,214 @@ export default function App() {
                         cardFaceMap[inspectedCard.id] || 0
                       )
                     }
-                    className="w-full h-auto block"
                   />
                 </div>
 
-                <div className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-3 space-y-2">
+                <div className="surface space-y-2">
                   <div className="flex items-start justify-between gap-2">
-                    <h3 className="text-sm font-extrabold text-slate-100">
-                      {inspectedCard.name}
-                    </h3>
+                    <h3 className="text-sm font-extrabold">{inspectedCard.name}</h3>
                     <ManaCostBadges manaCost={inspectedCard.mana_cost} size="sm" />
                   </div>
-                  <p className="text-[11px] font-semibold text-amber-300/90">
-                    {inspectedCard.type_line}
-                  </p>
-                  <p className="text-xs text-slate-300 whitespace-pre-line leading-relaxed max-h-28 overflow-y-auto pr-1">
+                  <p className="text-xs font-semibold text-amber-300">{inspectedCard.type_line}</p>
+                  <p className="note">Data: {cardSourceLabel(inspectedCard.card_data_source)}</p>
+                  <p className="text-xs text-slate-300 whitespace-pre-line leading-relaxed max-h-32 overflow-y-auto pr-1">
                     {inspectedCard.oracle_text ||
                       inspectedCard.card_faces?.[0]?.oracle_text ||
                       'No Oracle text.'}
                   </p>
 
-                  <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
                     <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-bold">
-                        €{inspectedCard.prices?.eur || '0.20'}
-                      </span>
-                      <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 font-bold">
-                        ${inspectedCard.prices?.usd || '0.25'}
-                      </span>
+                      <span className="price-tag is-eur">€{inspectedCard.prices?.eur || '0.20'}</span>
+                      <span className="price-tag is-usd">${inspectedCard.prices?.usd || '0.25'}</span>
                     </div>
-
-                    <button
-                      onClick={() => addCardToDeck(inspectedCard, 'mainboard')}
-                      className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs transition"
-                    >
-                      + Add to Deck
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Analytics & Rules Validation Tabs */}
-          <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3.5 flex-1 flex flex-col">
-            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-950 rounded-xl border border-slate-800 mb-3">
-              <button
-                onClick={() => setRightTab('analytics')}
-                className={`py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition ${
-                  rightTab === 'analytics'
-                    ? 'bg-slate-800 text-amber-300 shadow'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <BarChart3 className="w-3.5 h-3.5" />
-                Analytics
-              </button>
-              <button
-                onClick={() => setRightTab('rules')}
-                className={`py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition ${
-                  rightTab === 'rules'
-                    ? 'bg-slate-800 text-amber-300 shadow'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Rules Engine
-                {validation.overall !== 'legal' && (
-                  <span className="w-2 h-2 rounded-full bg-rose-500" />
-                )}
-              </button>
-            </div>
-
-            {rightTab === 'analytics' ? (
-              <div className="space-y-4">
-                {/* Mana Curve Bar Chart */}
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-xs font-bold text-slate-300">
-                      Mana Curve (Non-Land Spells)
-                    </span>
-                    <span className="text-[11px] text-amber-300 font-semibold">
-                      Avg {analytics.avgCmc} CMC
-                    </span>
-                  </div>
-                  <div className="h-36 w-full bg-slate-950/60 rounded-xl p-2 border border-slate-800/80">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={analytics.curveBins} margin={{ top: 5, right: 5, left: -24, bottom: 0 }}>
-                        <XAxis
-                          dataKey="cmc"
-                          stroke="#94a3b8"
-                          fontSize={11}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          stroke="#64748b"
-                          fontSize={10}
-                          tickLine={false}
-                          allowDecimals={false}
-                        />
-                        <RechartsTooltip
-                          contentStyle={{
-                            backgroundColor: '#0f172a',
-                            border: '1px solid #334155',
-                            borderRadius: '8px',
-                            fontSize: '12px'
-                          }}
-                        />
-                        <Bar dataKey="count" radius={[4, 4, 0, 0]}>
-                          {analytics.curveBins.map((entry, idx) => (
-                            <Cell
-                              key={idx}
-                              fill={entry.count > 0 ? '#f59e0b' : '#1e293b'}
-                            />
-                          ))}
-                        </Bar>
-                      </BarChart>
-                    </ResponsiveContainer>
+                    {activeDeck.id && (
+                      <button type="button" onClick={() => addCardToDeck(inspectedCard, 'mainboard')} className="cm-btn cm-btn-sm cm-btn-primary">
+                        <Plus className="w-3 h-3" /> Add to deck
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* Color Distribution Breakdown */}
-                <div>
-                  <span className="text-xs font-bold text-slate-300 block mb-2">
-                    Color Identity Breakdown
-                  </span>
-                  <div className="space-y-1.5">
-                    {analytics.colorPieData.map((item) => (
-                      <div key={item.code} className="flex items-center justify-between text-xs">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="w-3 h-3 rounded-full"
-                            style={{ backgroundColor: item.accent }}
-                          />
-                          <span className="text-slate-300 font-medium">{item.name}</span>
+                <div className="surface link-list space-y-1.5 text-xs">
+                  <h3 className="font-bold text-slate-200">Also in decks</h3>
+                  {decks.filter((deck) => deck.id !== activeDeck.id && deck.entries?.some(
+                    (entry) => entry.card?.name?.toLowerCase() === inspectedCard.name.toLowerCase()
+                  )).map((deck) => (
+                    <div key={deck.id}>
+                      <a href={`#/deck/${encodeURIComponent(deck.id)}`} onClick={() => setActiveDeckId(deck.id)}>{deck.name}</a>
+                      <span className="text-slate-400"> · {profile?.displayName || 'Guest'} (your deck)</span>
+                    </div>
+                  ))}
+                  {cardDecksError ? <p role="alert" className="note is-warn">Could not load community decks: {cardDecksError}</p> : !cardDecks ? (
+                    <p role="status" className="note">Loading community decks...</p>
+                  ) : (
+                    <>
+                      {cardDecks.decks.map((deck) => (
+                        <div key={deck.id}>
+                          <a href={`#/community/deck/${encodeURIComponent(deck.id)}`}>{deck.title}</a>
+                          <span className="text-slate-400"> · {deck.author.displayName} (community)</span>
                         </div>
-                        <span className="font-bold text-slate-200">{item.value} cards</span>
-                      </div>
-                    ))}
-                  </div>
+                      ))}
+                      {!cardDecks.total && <p className="note">No community decks contain this card.</p>}
+                      {cardDecks.pages > 1 && (
+                        <div className="pager">
+                          <button type="button" disabled={cardDeckPage <= 1} onClick={() => setCardDeckPage((page) => page - 1)} className="cm-btn cm-btn-sm">Previous</button>
+                          <span>Page {cardDecks.page} of {cardDecks.pages}</span>
+                          <button type="button" disabled={cardDeckPage >= cardDecks.pages} onClick={() => setCardDeckPage((page) => page + 1)} className="cm-btn cm-btn-sm">Next</button>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
-
-                {/* Card Type Composition */}
-                <div className="pt-2 border-t border-slate-800">
-                  <span className="text-xs font-bold text-slate-300 block mb-2">
-                    Card Type Composition
-                  </span>
-                  <div className="grid grid-cols-2 gap-2">
-                    {Object.entries(analytics.typeCounts).map(([type, count]) => (
-                      <div
-                        key={type}
-                        className="bg-slate-950/70 border border-slate-800/80 rounded-lg px-2.5 py-1.5 flex items-center justify-between text-xs"
-                      >
-                        <span className="text-slate-400 truncate pr-1">{type}</span>
-                        <span className="font-extrabold text-amber-300">{count}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
+              </>
             ) : (
-              /* Real-time Rules & Legality Checklist */
-              <div className="space-y-2.5">
-                <p className="text-xs text-slate-400">
-                  Automated validation against official{' '}
-                  <span className="text-slate-200 font-semibold uppercase">
-                    {activeDeck.format}
-                  </span>{' '}
-                  constructed rules:
-                </p>
-
-                {validation.checks.map((chk) => (
-                  <div
-                    key={chk.id}
-                    className={`p-3 rounded-xl border text-xs space-y-1 ${
-                      chk.status === 'pass'
-                        ? 'bg-emerald-950/25 border-emerald-500/30'
-                        : chk.status === 'warn'
-                        ? 'bg-amber-950/25 border-amber-500/30'
-                        : 'bg-rose-950/35 border-rose-500/40'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 font-bold">
-                      {chk.status === 'pass' && (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                      )}
-                      {chk.status === 'warn' && (
-                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                      )}
-                      {chk.status === 'fail' && (
-                        <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                      )}
-                      <span className="text-slate-100">{chk.title}</span>
-                    </div>
-                    <p className="text-slate-300 pl-6 leading-relaxed">{chk.detail}</p>
-                  </div>
-                ))}
-
-                {!profile && <div className="pt-2 flex justify-between items-center">
-                  <button
-                    onClick={handleResetDemoDecks}
-                    className="text-xs text-slate-400 hover:text-amber-300 flex items-center gap-1"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Reset Demo Decks
-                  </button>
-                </div>}
-              </div>
+              <p className="inspector-empty">Select a card from the deck or the browser to inspect it.</p>
             )}
+
+            {activeDeck.id && <div className="surface space-y-3">
+              <div className="segmented is-block" role="tablist" aria-label="Deck insights">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === 'analytics'}
+                  onClick={() => setRightTab('analytics')}
+                  className={`segmented-item${rightTab === 'analytics' ? ' is-active' : ''}`}
+                >
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  Analytics
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === 'rules'}
+                  onClick={() => setRightTab('rules')}
+                  className={`segmented-item${rightTab === 'rules' ? ' is-active' : ''}`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Rules
+                  {validation.overall !== 'legal' && <span className="status-dot" aria-label="Needs attention" />}
+                </button>
+              </div>
+
+              {rightTab === 'analytics' ? (
+                <div className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-xs font-bold text-slate-300">Mana curve (non-land)</span>
+                      <span className="text-[11px] text-amber-300 font-semibold">Avg {analytics.avgCmc} CMC</span>
+                    </div>
+                    <div className="h-36 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={analytics.curveBins} margin={{ top: 5, right: 5, left: -24, bottom: 0 }}>
+                          <XAxis dataKey="cmc" stroke="#8fa3ae" fontSize={11} tickLine={false} />
+                          <YAxis stroke="#6b7f8b" fontSize={10} tickLine={false} allowDecimals={false} />
+                          <RechartsTooltip
+                            cursor={{ fill: 'rgba(238, 237, 230, 0.06)' }}
+                            contentStyle={{
+                              backgroundColor: '#121a22',
+                              border: '1px solid #2a3945',
+                              borderRadius: '6px',
+                              fontSize: '12px'
+                            }}
+                          />
+                          <Bar dataKey="count" radius={[4, 4, 0, 0]}>
+                            {analytics.curveBins.map((entry, idx) => (
+                              <Cell key={idx} fill={entry.count > 0 ? '#91adbc' : '#1c2832'} />
+                            ))}
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="text-xs font-bold text-slate-300 block mb-2">Color identity</span>
+                    <div className="space-y-1.5">
+                      {analytics.colorPieData.length === 0 && <p className="note">Colorless</p>}
+                      {analytics.colorPieData.map((item) => (
+                        <div key={item.code} className="flex items-center justify-between text-xs">
+                          <div className="flex items-center gap-2">
+                            <span className="w-3 h-3 rounded-full" style={{ backgroundColor: item.accent }} />
+                            <span className="text-slate-300 font-medium">{item.name}</span>
+                          </div>
+                          <span className="font-bold text-slate-200">{item.value} cards</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-800">
+                    <span className="text-xs font-bold text-slate-300 block mb-2">Card types</span>
+                    <div className="mini-types">
+                      {Object.entries(analytics.typeCounts).map(([type, count]) => (
+                        <div className="mini-type" key={type}>
+                          <span>{type}</span>
+                          <strong>{count}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="note">
+                    Automated validation against official <strong className="uppercase">{activeDeck.format}</strong> rules.
+                  </p>
+                  <RuleChecks checks={validation.checks} />
+                  {!profile && (
+                    <button type="button" onClick={handleResetDemoDecks} className="cm-btn cm-btn-sm">
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reset demo decks
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>}
           </div>
         </aside>
-        <aside className="deck-table-panel" aria-label="Deck card table">
-          <div className="deck-list-header">
-            <span>All cards</span>
-            <strong>{activeDeck.entries.reduce((sum, entry) => sum + entry.quantity, 0)}</strong>
-          </div>
-          <div className="deck-list-scroll" ref={deckListScrollRef}>
-            {activeDeck.entries.map(({ card, quantity, zone }) => (
-              <button
-                type="button"
-                key={`${zone}-${card.id}-${card.name}`}
-                data-deck-card-id={card.id}
-                className={`deck-list-row ${
-                  inspectedCard?.id === card.id ? 'is-selected' : ''
-                }`}
-                onClick={() => {
-                  setInspectedCard(card);
-                  setShowInspector(true);
-                  setFanIndex(
-                    Math.max(
-                      0,
-                      fanEntries.findIndex(
-                        (entry) =>
-                          entry.card.id === card.id &&
-                          entry.card.name === card.name
-                      )
-                    )
-                  );
-                }}
-              >
-                <span className="deck-list-qty">{quantity}×</span>
-                <img
-                  src={getCardImage(card, cardFaceMap[card.id] || 0)}
-                  alt=""
-                  onError={(event) =>
-                    repairCardImage(card, event, cardFaceMap[card.id] || 0)
-                  }
-                />
-                <span className="deck-list-name">{card.name}</span>
-                <ManaCostBadges manaCost={card.mana_cost} size="sm" />
-              </button>
-            ))}
-          </div>
-        </aside>
-        </>)}
       </main>
+
+      {isCompact && (
+        <nav className="mobile-tabbar" aria-label="Mobile navigation">
+          <button
+            type="button"
+            className={`mobile-tab${mobileTab === 'deck' ? ' is-active' : ''}`}
+            onClick={() => goMobileTab('deck')}
+            aria-current={mobileTab === 'deck' ? 'page' : undefined}
+          >
+            <Hammer />
+            <span>Deck</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab${mobileTab === 'cards' ? ' is-active' : ''}`}
+            onClick={() => goMobileTab('cards')}
+            aria-current={mobileTab === 'cards' ? 'page' : undefined}
+          >
+            <Search />
+            <span>Cards</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab${mobileTab === 'inspect' ? ' is-active' : ''}`}
+            onClick={() => goMobileTab('inspect')}
+            aria-current={mobileTab === 'inspect' ? 'page' : undefined}
+          >
+            <Eye />
+            <span>Inspect</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab${mobileTab === 'community' ? ' is-active' : ''}`}
+            onClick={() => goMobileTab('community')}
+            aria-current={mobileTab === 'community' ? 'page' : undefined}
+          >
+            <Users />
+            <span>Community</span>
+          </button>
+        </nav>
+      )}
 
       {/* ================================================================== */}
       {/* COMMUNITY: BROWSE / DECK DETAIL                                    */}
@@ -2603,70 +3141,96 @@ export default function App() {
       {/* MODAL 1: OPENING HAND & LONDON MULLIGAN SIMULATOR                  */}
       {/* ================================================================== */}
       {showPlaytestModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-5xl w-full p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-              <div>
-                <h2 className="text-lg font-extrabold text-slate-100 flex items-center gap-2">
-                  <Shuffle className="w-5 h-5 text-violet-400" />
-                  Opening Hand & Mulligan Simulator
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Shuffled from {activeDeck.name} • Mulligans taken: {mulliganCount} • Library remaining: {playtestLibrary.length} cards
-                </p>
-              </div>
-              <button
-                onClick={() => setShowPlaytestModal(false)}
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Hand Cards Grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-3 py-2">
+        <Modal
+          title="Opening Hand & Mulligan Simulator"
+          subtitle={`Shuffled from ${activeDeck.name} • Mulligans: ${mulliganCount} • Library: ${playtestLibrary.length} cards`}
+          icon={Shuffle}
+          onClose={() => setShowPlaytestModal(false)}
+          size="2xl"
+          closeLabel="Close playtest"
+        >
+          <div className="cm-modal-body">
+            <div className="hand-grid">
               {playtestHand.map((card, idx) => (
-                <div
-                  key={`${card.id}-${idx}`}
-                  className="bg-slate-950 rounded-xl p-1.5 border border-slate-800 flex flex-col items-center text-center shadow-lg hover:-translate-y-1 transition"
-                >
+                <div key={`${card.id}-${idx}`} className="hand-card">
                   <img
                     src={getCardImage(card)}
                     alt={card.name}
                     onError={(e) => repairCardImage(card, e)}
-                    className="w-full h-auto rounded-lg"
                   />
-                  <span className="text-[11px] font-bold text-slate-200 mt-1.5 truncate w-full">
-                    {card.name}
-                  </span>
+                  <span className="hand-card-name">{card.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlaytestHand((current) => current.filter((_, handIndex) => handIndex !== idx));
+                      setPlaytestBattlefield((current) => [...current, card]);
+                    }}
+                    className="cm-btn cm-btn-sm cm-btn-block"
+                  >
+                    Play
+                  </button>
                 </div>
               ))}
             </div>
 
-            {/* Simulator Controls */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="zone-grid">
+              {[
+                ['Battlefield', playtestBattlefield, setPlaytestBattlefield],
+                ['Graveyard', playtestGraveyard, setPlaytestGraveyard],
+                ['Exile', playtestExile, setPlaytestExile]
+              ].map(([title, cards, setter]) => (
+                <div key={title} className="zone-box">
+                  <div className="zone-box-head">
+                    <span>{title}</span><span>{cards.length}</span>
+                  </div>
+                  <div className="zone-cards">
+                    {cards.map((card, index) => (
+                      <button
+                        type="button"
+                        key={`${card.id}-${index}`}
+                        title={`Return ${card.name} to hand`}
+                        onClick={() => {
+                          setter((current) => current.filter((_, cardIndex) => cardIndex !== index));
+                          setPlaytestHand((current) => [...current, card]);
+                        }}
+                        className="chip"
+                      >
+                        {card.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="playtest-foot">
+              <div className="btn-row">
                 <button
-                  onClick={() => startNewOpeningHand(0)}
-                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs flex items-center gap-1.5 transition"
+                  type="button"
+                  onClick={() => {
+                    setPlaytestTurn((current) => current + 1);
+                    setPlaytestMana(playtestTurn);
+                    drawOnePlaytestCard();
+                  }}
+                  className="cm-btn"
                 >
-                  <Shuffle className="w-3.5 h-3.5" />
-                  New 7-Card Hand
+                  Next turn ({playtestTurn + 1})
                 </button>
-                <button
-                  onClick={() => startNewOpeningHand(mulliganCount + 1)}
-                  className="px-3.5 py-2 rounded-xl bg-violet-600/25 hover:bg-violet-600/40 text-violet-200 border border-violet-500/40 font-bold text-xs transition"
-                >
+                <button type="button" onClick={() => setPlaytestMana((current) => current + 1)} className="cm-btn">
+                  Mana {playtestMana}
+                </button>
+                <button type="button" onClick={() => startNewOpeningHand(0)} className="cm-btn cm-btn-primary">
+                  <Shuffle className="w-4 h-4" />
+                  New 7-card hand
+                </button>
+                <button type="button" onClick={() => startNewOpeningHand(mulliganCount + 1)} className="cm-btn">
                   Mulligan to {Math.max(1, 7 - (mulliganCount + 1))}
                 </button>
-                <button
-                  onClick={drawOnePlaytestCard}
-                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs transition"
-                >
-                  + Draw 1 Card (Next Turn)
+                <button type="button" onClick={drawOnePlaytestCard} className="cm-btn">
+                  Draw 1 card
                 </button>
               </div>
-              <span className="text-xs text-slate-400">
+              <span className="note">
                 Lands in hand:{' '}
                 <strong className="text-emerald-400">
                   {
@@ -2679,180 +3243,170 @@ export default function App() {
               </span>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
 
       {/* ================================================================== */}
       {/* MODAL 2: MTG ARENA IMPORT / EXPORT                                 */}
       {/* ================================================================== */}
       {showImportExportModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div>
-                <h2 className="text-lg font-extrabold text-slate-100">
-                  MTG Arena / MTGO Decklist Import & Export
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Export the selected deck or import a list into a new deck using the name and format from New Deck.
-                </p>
-              </div>
-              <button
-                onClick={() => setShowImportExportModal(false)}
-                disabled={isImporting}
-                aria-label="Back to New Deck"
-                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Export Column */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="decklist-export" className="text-xs font-bold text-slate-300">
-                    {activeDeck.id ? `Export Current Deck (${activeDeck.name})` : 'No deck selected to export'}
+        <Modal
+          title="Decklist Import & Export"
+          subtitle="Export the selected deck or import a list into a new deck using the name and format from New Deck."
+          icon={ArrowRightLeft}
+          onClose={() => { if (!isImporting) setShowImportExportModal(false); }}
+          size="2xl"
+          closeLabel="Back to New Deck"
+        >
+          <div className="cm-modal-body">
+            <div className="two-col">
+              <div className="col-stack">
+                <div className="col-head">
+                  <label htmlFor="decklist-export">
+                    {activeDeck.id ? `Export: ${activeDeck.name}` : 'No deck selected to export'}
                   </label>
-                  <button
-                    onClick={handleCopyExport}
-                    disabled={!activeDeck.id || !exportedArenaText}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold text-xs"
-                  >
-                    {copiedExport ? (
-                      <>
-                        <Check className="w-3.5 h-3.5" /> Copied!
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" /> Copy List
-                      </>
-                    )}
-                  </button>
+                  <div className="btn-row">
+                    <select
+                      value={exportFormat}
+                      onChange={(event) => setExportFormat(event.target.value)}
+                      className="cm-input"
+                      aria-label="Export format"
+                    >
+                      <option value="arena">MTG Arena</option>
+                      <option value="moxfield">Moxfield</option>
+                      <option value="mtgo">MTGO</option>
+                      <option value="csv">CSV</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleCopyExport}
+                      disabled={!activeDeck.id || !exportedArenaText}
+                      className="cm-btn cm-btn-primary"
+                    >
+                      {copiedExport ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" /> Copied!
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" /> Copy list
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   id="decklist-export"
                   readOnly
                   value={exportedArenaText}
-                  className="w-full h-64 bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs font-mono text-slate-200 focus:outline-none"
+                  className="cm-input mono-area"
                 />
               </div>
 
-              {/* Import Column */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label htmlFor="decklist-import" className="text-xs font-bold text-slate-300">
-                    Import New Deck: {newDeckName.trim() || '(enter a deck name)'}
+              <div className="col-stack">
+                <div className="col-head">
+                  <label htmlFor={importMode === 'link' ? 'decklist-import-link' : 'decklist-import'}>
+                    Import new deck: {newDeckName.trim() || '(enter a deck name)'}
                   </label>
                   <button
+                    type="button"
                     onClick={handleImportDeckText}
                     disabled={isImporting}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs disabled:opacity-50"
+                    className="cm-btn cm-btn-primary"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    {isImporting ? 'Resolving via Scryfall...' : 'Import New Deck'}
+                    {isImporting ? 'Resolving via Scryfall...' : 'Import new deck'}
                   </button>
                 </div>
-                <textarea
-                  id="decklist-import"
-                  value={importText}
-                  onChange={(e) => { setImportText(e.target.value); setImportError(''); }}
-                  placeholder={`Commander\n1 Niv-Mizzet, Parun\n\nDeck\n1 Sol Ring\n1 Counterspell\n\nSideboard\n1 Lightning Bolt`}
-                  className="w-full h-64 bg-slate-950 border border-slate-800 focus:border-amber-400 rounded-xl p-3 text-xs font-mono text-slate-200 focus:outline-none"
-                />
-                <p className="text-xs text-slate-400">Use Commander, Deck and Sideboard headings to assign zones. Card types are loaded from Scryfall.</p>
-                {importError && <p role="alert" className="text-xs text-rose-400">{importError}</p>}
+                <div className="segmented">
+                  <button type="button" onClick={() => { setImportMode('text'); setImportError(''); }} className={`segmented-item${importMode === 'text' ? ' is-active' : ''}`}>Decklist text</button>
+                  <button type="button" onClick={() => { setImportMode('link'); setImportError(''); }} className={`segmented-item${importMode === 'link' ? ' is-active' : ''}`}>Deck link</button>
+                </div>
+                {importMode === 'link' ? (
+                  <>
+                    <input
+                      id="decklist-import-link"
+                      type="url"
+                      value={importLink}
+                      onChange={(e) => { setImportLink(e.target.value); setImportError(''); }}
+                      placeholder="https://www.moxfield.com/decks/..."
+                      className="cm-input"
+                    />
+                    <p className="note">Paste a public Moxfield or Archidekt deck link. Private decks and unsupported links cannot be imported.</p>
+                  </>
+                ) : (
+                  <>
+                    <textarea
+                      id="decklist-import"
+                      value={importText}
+                      onChange={(e) => { setImportText(e.target.value); setImportError(''); }}
+                      placeholder={`Commander\n1 Niv-Mizzet, Parun\n\nDeck\n1 Sol Ring\n1 Counterspell\n\nSideboard\n1 Lightning Bolt`}
+                      className="cm-input mono-area"
+                    />
+                    <p className="note">Use Commander, Deck and Sideboard headings to assign zones. Card data comes from Scryfall or the local snapshot if rate-limited.</p>
+                  </>
+                )}
+                {importError && <p role="alert" className="note is-error">{importError}</p>}
               </div>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
 
       {/* ================================================================== */}
       {/* MODAL 3: NEW DECK MODAL                                            */}
       {/* ================================================================== */}
       {showNewDeckModal && !showImportExportModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4">
-          <form
-            onSubmit={handleCreateDeck}
-            className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4"
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h2 className="text-base font-extrabold text-slate-100">
-                Create New MTG Deck
-              </h2>
-              <button
-                type="button"
-                onClick={() => setShowNewDeckModal(false)}
-                className="p-1 rounded-lg bg-slate-800 text-slate-400"
-              >
-                <X className="w-4 h-4" />
-              </button>
+        <Modal title="Create New Deck" icon={Plus} onClose={() => setShowNewDeckModal(false)} size="md" closeLabel="Close new deck">
+          <form onSubmit={handleCreateDeck} className="cm-form">
+            <div className="cm-field">
+              <label htmlFor="new-deck-name">Deck name</label>
+              <input
+                id="new-deck-name"
+                type="text"
+                required
+                autoFocus
+                value={newDeckName}
+                onChange={(e) => setNewDeckName(e.target.value)}
+                placeholder="e.g., Atraxa Superfriends"
+                className="cm-input"
+              />
             </div>
 
-            <div className="space-y-3">
-              <div>
-                <label htmlFor="new-deck-name" className="text-xs font-bold text-slate-300 block mb-1">
-                  Deck Name
-                </label>
-                <input
-                  id="new-deck-name"
-                  type="text"
-                  required
-                  value={newDeckName}
-                  onChange={(e) => setNewDeckName(e.target.value)}
-                  placeholder="e.g., Atraxa Superfriends or Azorius Control"
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
-                />
-              </div>
-
-              <div>
-                <label className="text-xs font-bold text-slate-300 block mb-1">
-                  Format & Validation Ruleset
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {['commander', 'modern', 'standard'].map((fmt) => (
-                    <button
-                      type="button"
-                      key={fmt}
-                      onClick={() => setNewDeckFormat(fmt)}
-                      className={`py-2 rounded-xl text-xs font-bold uppercase border transition ${
-                        newDeckFormat === fmt
-                          ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {fmt}
-                    </button>
-                  ))}
-                </div>
+            <div className="cm-field">
+              <span id="new-deck-format-label" className="text-xs font-bold">Format & validation ruleset</span>
+              <div className="segmented is-block" role="group" aria-labelledby="new-deck-format-label">
+                {['commander', 'modern', 'standard'].map((fmt) => (
+                  <button
+                    type="button"
+                    key={fmt}
+                    onClick={() => setNewDeckFormat(fmt)}
+                    aria-pressed={newDeckFormat === fmt}
+                    className={`segmented-item${newDeckFormat === fmt ? ' is-active' : ''}`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="cm-modal-actions">
               <button
                 type="button"
                 onClick={() => { setImportError(''); setShowImportExportModal(true); }}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold inline-flex items-center gap-1"
+                className="cm-btn cm-btn-left"
               >
-                <ArrowRightLeft className="w-3.5 h-3.5" /> Import / Export
+                <ArrowRightLeft className="w-4 h-4" /> Import / Export
               </button>
-              <button
-                type="button"
-                onClick={() => setShowNewDeckModal(false)}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold"
-              >
+              <button type="button" onClick={() => setShowNewDeckModal(false)} className="cm-btn">
                 Cancel
               </button>
-              <button
-                type="submit"
-                className="px-4 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold"
-              >
-                Create Deck
+              <button type="submit" className="cm-btn cm-btn-primary">
+                Create deck
               </button>
             </div>
           </form>
-        </div>
+        </Modal>
       )}
 
       {/* ================================================================== */}

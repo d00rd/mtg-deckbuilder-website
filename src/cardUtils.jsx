@@ -16,26 +16,20 @@ export function ManaCostBadges({ manaCost, size = 'sm' }) {
   if (!manaCost) return null;
   // Handle split/double-faced mana costs like "{1}{U} // {2}{R}"
   const parts = manaCost.split('//');
-  const sizeClasses = size === 'sm'
-    ? 'w-4 h-4 text-[10px]'
-    : 'w-5 h-5 text-xs';
+  const sizeClass = size === 'sm' ? '' : ' is-md';
 
   const renderSymbols = (str, groupIdx) => {
     const matches = str.match(/\{([^}]+)\}/g) || [];
     return matches.map((raw, idx) => {
       const symbol = raw.replace(/[{}]/g, '');
-      let styleClass = 'bg-slate-300 text-slate-900 border-slate-400';
-      if (symbol === 'W') styleClass = 'bg-amber-100 text-amber-950 border-amber-300';
-      else if (symbol === 'U') styleClass = 'bg-sky-500 text-white border-sky-300';
-      else if (symbol === 'B') styleClass = 'bg-zinc-800 text-zinc-100 border-zinc-500';
-      else if (symbol === 'R') styleClass = 'bg-rose-600 text-white border-rose-400';
-      else if (symbol === 'G') styleClass = 'bg-emerald-600 text-white border-emerald-400';
-      else if (symbol.includes('/')) styleClass = 'bg-gradient-to-br from-amber-300 to-sky-500 text-slate-950 border-white/50';
+      let colorClass = '';
+      if ('WUBRG'.includes(symbol) && symbol.length === 1) colorClass = ` mana-${symbol}`;
+      else if (symbol.includes('/')) colorClass = ' mana-hybrid';
 
       return (
         <span
           key={`${groupIdx}-${idx}`}
-          className={`inline-flex items-center justify-center rounded-full font-bold border shadow-sm leading-none select-none ${sizeClasses} ${styleClass}`}
+          className={`mana-pip${sizeClass}${colorClass}`}
           title={`Mana symbol ${raw}`}
         >
           {symbol}

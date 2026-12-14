@@ -9,7 +9,13 @@ test('imports and exports decklists with zones, card types and Arena notation', 
   process.env.DECK_DATA_DIR = directory;
   process.env.DATABASE_URL = '';
   process.env.VERCEL = '1';
+  process.env.ORACLE_CARDS_FILE = path.join(directory, 'oracle.jsonl');
+  await fs.writeFile(process.env.ORACLE_CARDS_FILE, [
+    { id: 'snapshot-sol', name: 'Sol Ring', type_line: 'Artifact', games: ['paper'], color_identity: [], prices: { usd: '1.50' } },
+    { id: 'snapshot-dragon', name: 'Blue Dragon', type_line: 'Creature — Dragon', games: ['paper'], color_identity: ['U'], prices: { usd: '5.00' } }
+  ].map((card) => JSON.stringify(card)).join('\n'));
   const originalFetch = globalThis.fetch;
+  let rateLimited = false;
   const cards = {
     'Niv-Mizzet, Parun': 'Legendary Creature — Dragon Wizard',
     'Teferi, Hero of Dominaria': 'Legendary Planeswalker — Teferi',
@@ -20,9 +26,15 @@ test('imports and exports decklists with zones, card types and Arena notation', 
   globalThis.fetch = async (url, options) => {
     if (String(url).startsWith('https://api.scryfall.com/cards/named?')) {
       const name = new URL(url).searchParams.get('fuzzy');
+      if (rateLimited) return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
       return cards[name]
         ? Response.json({ id: name, name, type_line: cards[name], color_identity: [] })
         : new Response(null, { status: 404 });
+    }
+    if (String(url).startsWith('https://api.scryfall.com/cards/search?')) {
+      return rateLimited
+        ? new Response(null, { status: 429, headers: { 'Retry-After': '60' } })
+        : Response.json({ data: [{ id: 'live-bolt', name: 'Lightning Bolt' }] });
     }
     return originalFetch(url, options);
   };
@@ -64,7 +76,12 @@ test('imports and exports decklists with zones, card types and Arena notation', 
     assert.deepEqual((await parsed.json()).entries, deck.entries.map(({ card, quantity, zone }) => ({ name: card.name, quantity, zone })));
     const roundTrip = await request('/api/decks', 'POST', { name: 'Round trip', decklist: view.arenaExport });
     assert.equal(roundTrip.status, 201, await roundTrip.clone().text());
-    assert.deepEqual((await roundTrip.json()).entries, deck.entries);
+    const roundTripEntries = (await roundTrip.json()).entries;
+    assert.ok(roundTripEntries.every((item) => item.card.card_data_source === 'scryfall-cache'));
+    assert.deepEqual(
+      roundTripEntries.map(({ card, ...entry }) => ({ ...entry, card: { ...card, card_data_source: 'scryfall-live' } })),
+      deck.entries
+    );
 
     for (const [badText, message] of [
       ['Deck\nnot a card line', /line 2/i],
@@ -80,6 +97,39 @@ test('imports and exports decklists with zones, card types and Arena notation', 
     assert.equal(failedPatch.status, 400);
     assert.deepEqual((await (await request(`/api/decks/${deck.id}`)).json()).entries, deck.entries);
     assert.equal((await (await request('/api/decks')).json()).length, original.length + 2);
+
+    const liveSearch = await (await request('/api/cards/search?q=bolt')).json();
+    assert.equal(liveSearch.source, 'scryfall-live');
+    assert.equal(liveSearch.data[0].card_data_source, 'scryfall-live');
+    const cachedSearch = await (await request('/api/cards/search?q=bolt')).json();
+    assert.equal(cachedSearch.source, 'server-cache');
+    assert.equal(cachedSearch.data[0].card_data_source, 'scryfall-cache');
+
+    rateLimited = true;
+    const fallback = await request('/api/decks', 'POST', { name: 'Fallback', decklist: '1 Mountain\n1 Sol Ring\n1 Blue Dragon' });
+    assert.equal(fallback.status, 201, await fallback.clone().text());
+    const fallbackDeck = await fallback.json();
+    assert.deepEqual(fallbackDeck.entries.map((entry) => entry.card.card_data_source), ['scryfall-cache', 'oracle-file', 'oracle-file']);
+    const savedFallback = await (await request(`/api/decks/${fallbackDeck.id}`)).json();
+    assert.equal(savedFallback.entries[1].card.card_data_source, 'oracle-file');
+    const search = await request('/api/cards/search?q=game%3Apaper%20dragon%20id%3E%3DU');
+    assert.equal(search.status, 200);
+    const searchResult = await search.json();
+    assert.equal(searchResult.source, 'oracle-file');
+    assert.equal(searchResult.data[0].name, 'Blue Dragon');
+    assert.equal(searchResult.data[0].card_data_source, 'oracle-file');
+    const priceSearch = await request('/api/cards/search?q=game%3Apaper%20usd%3E%3D1.50%20usd%3C%3D2.00');
+    assert.equal(priceSearch.status, 200);
+    const priced = await priceSearch.json();
+    assert.equal(priced.source, 'oracle-file');
+    assert.deepEqual(priced.data.map((card) => card.name), ['Sol Ring']);
+    const unsupported = await request('/api/cards/search?q=game%3Apaper%20o%3Aflying');
+    assert.equal(unsupported.status, 429);
+    assert.match((await unsupported.json()).error, /local search supports/i);
+    const missing = await request('/api/decks', 'POST', { name: 'Missing', decklist: '1 Missing Snapshot Card' });
+    assert.equal(missing.status, 429);
+    assert.match((await missing.json()).error, /not found exactly/i);
+    assert.equal((await (await request('/api/decks')).json()).length, original.length + 3);
   } finally {
     if (server) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     globalThis.fetch = originalFetch;

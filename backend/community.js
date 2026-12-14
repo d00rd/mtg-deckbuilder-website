@@ -113,6 +113,7 @@ function parseListQuery(query) {
   const page = Math.max(1, Math.floor(Number(query.page)) || 1);
   return {
     q: cleanLine(query.q).slice(0, 80),
+    card: cleanLine(query.card).slice(0, 200),
     format: cleanLine(query.format).toLowerCase().slice(0, 32),
     sort: SORTS.has(query.sort) ? query.sort : 'recent',
     page,
@@ -413,7 +414,7 @@ function createPostgresStore(pool) {
       await pool.query('DELETE FROM community_sessions WHERE token_hash = $1', [tokenHash]);
     },
 
-    async listDecks({ q, format, sort, page, pageSize, authorId }) {
+    async listDecks({ q, card, format, sort, page, pageSize, authorId }) {
       const params = [];
       const where = [];
       const add = (value) => {
@@ -422,6 +423,14 @@ function createPostgresStore(pool) {
       };
       if (format) where.push(`p.format = ${add(format)}`);
       if (authorId) where.push(`p.author_id = ${add(authorId)}`);
+      if (card) {
+        const name = add(card);
+        where.push(`EXISTS (
+          SELECT 1 FROM published_deck_cards pc
+          JOIN cards c ON c.scryfall_id = pc.card_id
+          WHERE pc.published_deck_id = p.id AND LOWER(c.name) = LOWER(${name})
+        )`);
+      }
       if (q) {
         const like = add(escapeLike(q));
         const tag = add(q.toLowerCase());
@@ -694,11 +703,12 @@ function createFileStore(filePath, initialData = null) {
       write(data);
     },
 
-    async listDecks({ q, format, sort, page, pageSize, authorId }) {
+    async listDecks({ q, card, format, sort, page, pageSize, authorId }) {
       const data = read();
       const filtered = data.decks
         .filter((deck) => !format || deck.format === format)
         .filter((deck) => !authorId || deck.authorId === authorId)
+        .filter((deck) => !card || deck.entries.some((entry) => entry.card.name.toLowerCase() === card.toLowerCase()))
         .filter((deck) => !q || matches(data, deck, q))
         .map((deck) => toRow(data, deck))
         .sort(deckSorters[sort]);
@@ -1289,4 +1299,5 @@ export function registerCommunityRoutes(app, ctx) {
   }));
 
   app.use('/api/community', router);
+  return { getDeck: (id) => getStore().getDeck(id) };
 }

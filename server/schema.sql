@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS decks (
   name VARCHAR(255) NOT NULL,
   format VARCHAR(32) NOT NULL DEFAULT 'commander',
   description TEXT DEFAULT '',
+  metadata JSONB DEFAULT '{}'::jsonb,
   commander_card_id TEXT REFERENCES cards(scryfall_id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

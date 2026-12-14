@@ -29,3 +29,7 @@ dist-ssr
 # Community fallback store
 backend/data/community.json
 backend/data/user-decks/
+
+# Downloaded Scryfall snapshots
+/oracle-cards-*.jsonl
+/oracle-cards-*.jsonl.*.tmp

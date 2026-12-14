@@ -15,23 +15,6 @@
   min-width: 0;
 }
 
-a.app-icon-button {
-  text-decoration: none;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.cm-primary-action {
-  color: #0b1117 !important;
-  background: var(--accent) !important;
-  border-color: transparent !important;
-  font-weight: 700;
-}
-
-.cm-primary-action:hover {
-  background: var(--accent-bright) !important;
-}
-
 .cm-avatar {
   display: inline-flex;
   align-items: center;
@@ -70,8 +53,7 @@ a.app-icon-button {
 }
 
 /* ---------- Buttons & inputs ---------- */
-.cm-btn,
-a.cm-btn {
+.cm-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -904,6 +886,7 @@ a.cm-btn {
 .cm-modal-sm { max-width: 420px; }
 .cm-modal-md { max-width: 520px; }
 .cm-modal-lg { max-width: 640px; }
+.cm-modal-xl { max-width: 760px; }
 
 .cm-modal-head {
   display: flex;
@@ -992,16 +975,54 @@ a.cm-btn {
 }
 
 .cm-lightbox {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) 38px;
+  align-items: center;
+  gap: 10px;
+  padding: 18px;
+}
+
+.cm-lightbox-content {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 16px;
-  padding: 18px;
+  min-width: 0;
 }
 
 .cm-lightbox img {
   width: min(100%, 300px);
   border-radius: 12px;
+}
+
+.cm-lightbox-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 52px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: rgba(238, 237, 230, 0.07);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: background 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+.cm-lightbox-nav:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: rgba(145, 173, 188, 0.18);
+  color: var(--accent-bright);
+}
+
+.cm-lightbox-nav:focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 2px;
+}
+
+.cm-lightbox-nav:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .cm-lightbox-meta {
@@ -1016,6 +1037,14 @@ a.cm-btn {
   font-size: 13px;
   line-height: 1.5;
   white-space: pre-line;
+}
+
+.cm-lightbox-position {
+  grid-column: 2;
+  margin-top: 2px;
+  color: var(--text-soft);
+  font-size: 12px;
+  text-align: center;
 }
 
 /* ---------- Responsive ---------- */
@@ -1067,6 +1096,17 @@ a.cm-btn {
 
   .cm-profile-chip {
     padding: 0 6px;
+  }
+
+  .cm-lightbox {
+    grid-template-columns: 32px minmax(0, 1fr) 32px;
+    gap: 6px;
+    padding: 14px 10px;
+  }
+
+  .cm-lightbox-nav {
+    width: 32px;
+    height: 44px;
   }
 }
 
