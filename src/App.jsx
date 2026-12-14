@@ -1183,6 +1183,9 @@ export default function App() {
   const [showArchitectureModal, setShowArchitectureModal] = useState(false);
   const [showRulesPopup, setShowRulesPopup] = useState(false);
   const [showNewDeckModal, setShowNewDeckModal] = useState(false);
+  const [confirmDeleteDeck, setConfirmDeleteDeck] = useState(false);
+  const [deletingDeck, setDeletingDeck] = useState(false);
+  const [deleteDeckError, setDeleteDeckError] = useState('');
   const [showCompareModal, setShowCompareModal] = useState(false);
   const [showBudgetModal, setShowBudgetModal] = useState(false);
   const [showVersionsModal, setShowVersionsModal] = useState(false);
@@ -1655,6 +1658,37 @@ export default function App() {
     triggerToast(`Cloned deck as "${clone.name}"`);
   };
 
+  const deleteActiveDeck = async () => {
+    if (!activeDeck.id || deletingDeck) return;
+    setDeletingDeck(true);
+    setDeleteDeckError('');
+    try {
+      const response = await deckFetch(`/api/decks/${encodeURIComponent(activeDeck.id)}`, { method: 'DELETE' });
+      if (!response.ok) {
+        const result = await response.json();
+        throw new Error(result.error || `Could not delete deck (${response.status})`);
+      }
+
+      const deletedIndex = decks.findIndex((deck) => deck.id === activeDeck.id);
+      const remainingDecks = decks.filter((deck) => deck.id !== activeDeck.id);
+      const nextDeckId = remainingDecks[Math.min(deletedIndex, remainingDecks.length - 1)]?.id || '';
+      setDecks(remainingDecks);
+      setActiveDeckId(nextDeckId);
+      setServerDeckView(null);
+      if (route.deckId === activeDeck.id) {
+        const nextHash = nextDeckId ? `#/deck/${encodeURIComponent(nextDeckId)}` : '#/';
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+        setRoute(parseRoute(nextHash));
+      }
+      setConfirmDeleteDeck(false);
+      triggerToast(`Deleted "${activeDeck.name}"`);
+    } catch (error) {
+      setDeleteDeckError(error.message);
+    } finally {
+      setDeletingDeck(false);
+    }
+  };
+
   const compareDecks = async (secondId) => {
     if (!activeDeck.id || !secondId) return;
     compareRequestRef.current?.abort();
@@ -1922,6 +1956,20 @@ export default function App() {
               </label>
               <button
                 type="button"
+                onClick={() => {
+                  setDeleteDeckError('');
+                  setConfirmDeleteDeck(true);
+                }}
+                disabled={!activeDeck.id || decksLoading || deletingDeck}
+                className="cm-btn"
+                aria-label="Delete active deck"
+                title="Delete active deck"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span className="app-tool-label">Delete</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowNewDeckModal(true)}
                 disabled={!profileReady || decksLoading}
                 className="cm-btn app-new-deck"
@@ -1966,6 +2014,20 @@ export default function App() {
           )}
           <span>{toast.message}</span>
         </div>
+      )}
+
+      {confirmDeleteDeck && (
+        <ConfirmModal
+          title="Delete this deck?"
+          message={`"${activeDeck.name}" will be permanently deleted from your deck list.`}
+          confirmLabel="Delete deck"
+          busy={deletingDeck}
+          error={deleteDeckError}
+          onConfirm={deleteActiveDeck}
+          onClose={() => {
+            if (!deletingDeck) setConfirmDeleteDeck(false);
+          }}
+        />
       )}
 
       {showCompareModal && (
@@ -2392,13 +2454,6 @@ export default function App() {
               </button>
               <button type="button" onClick={() => setShowCompareModal(true)} className="cm-btn" title="Compare decks">
                 <ArrowRightLeft className="w-4 h-4" /> <span>Compare</span>
-              </button>
-              <button type="button" onClick={() => {
-                setBudgetLimit(activeDeck.budget?.limit || '');
-                setBudgetCurrency(activeDeck.budget?.currency || 'USD');
-                setShowBudgetModal(true);
-              }} className="cm-btn" title="Set budget">
-                <DollarSign className="w-4 h-4" /> <span>Budget</span>
               </button>
               <button type="button" onClick={() => setShowVersionsModal(true)} className="cm-btn" title="Deck versions">
                 <RotateCcw className="w-4 h-4" /> <span>Versions</span>
