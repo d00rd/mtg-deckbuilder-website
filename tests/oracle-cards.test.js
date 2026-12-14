@@ -68,7 +68,9 @@ test('looks up names and faces and searches the snapshot with app filters', asyn
     { id: '1', name: 'Jace // Vryn', card_faces: [{ name: 'Jace' }, { name: 'Vryn' }], games: ['paper'], type_line: 'Creature', color_identity: ['U'], edhrec_rank: 10, legalities: { commander: 'legal' }, prices: { usd: '2.50', eur: '5.00' } },
     { id: '2', name: 'Élite Dragon', games: ['paper'], type_line: 'Creature — Dragon', color_identity: ['U', 'R'], edhrec_rank: 1, prices: { usd: '5.00', eur: null } },
     { id: '3', name: 'Digital Dragon', games: ['arena'], type_line: 'Creature — Dragon', color_identity: ['U', 'R'] },
-    { id: '4', name: 'Jace', games: ['paper'], type_line: 'Planeswalker', color_identity: ['U', 'R'] }
+    { id: '4', name: 'Jace', games: ['paper'], type_line: 'Planeswalker', color_identity: ['U', 'R'] },
+    { id: '5', name: 'Sear', games: ['paper'], color_identity: ['R'], edhrec_rank: 1000 },
+    { id: '6', name: 'Searing Spear', games: ['paper'], color_identity: ['R'], edhrec_rank: 1 }
   ];
   try {
     await fs.writeFile(file, cards.map((card) => JSON.stringify(card)).join('\r\n'), 'utf8');
@@ -85,6 +87,7 @@ test('looks up names and faces and searches the snapshot with app filters', asyn
     assert.deepEqual((await oracle.search('game:paper usd>=2.50 usd<=5.00')).cards.map((card) => card.id), ['2', '1']);
     assert.deepEqual((await oracle.search('game:paper eur<=5.00')).cards.map((card) => card.id), ['1']);
     assert.deepEqual((await oracle.search('game:paper usd<=2.49')).cards, []);
+    assert.equal((await oracle.search('game:paper name:Sear')).cards[0].name, 'Sear');
     await assert.rejects(oracle.search('game:paper o:flying'), { status: 429 });
   } finally {
     await fs.rm(directory, { recursive: true, force: true });

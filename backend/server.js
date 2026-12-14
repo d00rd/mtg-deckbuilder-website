@@ -910,7 +910,8 @@ app.get('/api/cards/search', async (req, res) => {
   }
 
   try {
-    const url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(scryfallQuery)}&order=edhrec`;
+    const order = /\bname:/i.test(scryfallQuery) ? 'name' : 'edhrec';
+    const url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(scryfallQuery)}&order=${order}`;
     const response = await scryfall.get(url);
 
     if (!response.ok) {

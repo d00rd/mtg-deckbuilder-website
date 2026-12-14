@@ -1370,7 +1370,7 @@ export default function App() {
 
       // Build Scryfall syntax query
       const queryParts = ['game:paper'];
-      if (trimmed) queryParts.push(trimmed);
+      if (trimmed) queryParts.push(trimmed.includes(':') ? trimmed : `name:${trimmed}`);
       if (selectedType !== 'All') queryParts.push(`t:${selectedType.toLowerCase()}`);
       if (minPrice !== '') queryParts.push(`${priceCurrency}>=${minPrice.startsWith('.') ? `0${minPrice}` : minPrice}`);
       if (maxPrice !== '') queryParts.push(`${priceCurrency}<=${maxPrice.startsWith('.') ? `0${maxPrice}` : maxPrice}`);

@@ -16,6 +16,7 @@ test('imports and exports decklists with zones, card types and Arena notation', 
   ].map((card) => JSON.stringify(card)).join('\n'));
   const originalFetch = globalThis.fetch;
   let rateLimited = false;
+  let searchUrl;
   const cards = {
     'Niv-Mizzet, Parun': 'Legendary Creature — Dragon Wizard',
     'Teferi, Hero of Dominaria': 'Legendary Planeswalker — Teferi',
@@ -32,6 +33,7 @@ test('imports and exports decklists with zones, card types and Arena notation', 
         : new Response(null, { status: 404 });
     }
     if (String(url).startsWith('https://api.scryfall.com/cards/search?')) {
+      searchUrl = String(url);
       return rateLimited
         ? new Response(null, { status: 429, headers: { 'Retry-After': '60' } })
         : Response.json({ data: [{ id: 'live-bolt', name: 'Lightning Bolt' }] });
@@ -104,6 +106,8 @@ test('imports and exports decklists with zones, card types and Arena notation', 
     const cachedSearch = await (await request('/api/cards/search?q=bolt')).json();
     assert.equal(cachedSearch.source, 'server-cache');
     assert.equal(cachedSearch.data[0].card_data_source, 'scryfall-cache');
+    await request('/api/cards/search?q=game%3Apaper%20name%3ABolt');
+    assert.equal(new URL(searchUrl).searchParams.get('order'), 'name');
 
     rateLimited = true;
     const fallback = await request('/api/decks', 'POST', { name: 'Fallback', decklist: '1 Mountain\n1 Sol Ring\n1 Blue Dragon' });

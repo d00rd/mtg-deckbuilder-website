@@ -392,7 +392,7 @@ button:disabled {
   transform: translateY(-50%);
 }
 
-.browser-filter-toggle {
+.browser-filter-toggle.cm-btn {
   display: none;
   flex: none;
 }
@@ -624,6 +624,7 @@ button:disabled {
 
 /* ---------- Inspector ---------- */
 .inspector-card-image {
+  flex: none;
   width: min(100%, 240px);
   margin: 0 auto;
   aspect-ratio: 488 / 680;
@@ -1670,7 +1671,7 @@ button:disabled {
     z-index: 42;
   }
 
-  .browser-filter-toggle {
+  .browser-filter-toggle.cm-btn {
     display: inline-flex;
   }
 

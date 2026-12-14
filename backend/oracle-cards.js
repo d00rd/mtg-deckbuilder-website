@@ -125,11 +125,16 @@ export function createOracleCards(filePath) {
   async function search(query) {
     const terms = [];
     const predicates = [];
+    let nameSearch = false;
     for (const token of query.trim().split(/\s+/)) {
       let match;
       if (!token) continue;
       if (/^game:paper$/i.test(token)) predicates.push((card) => card.games.includes('paper'));
       else if (/^f:commander$/i.test(token)) predicates.push((card) => card.commanderLegal);
+      else if ((match = token.match(/^name:([\p{L}\p{N}',./-]+)$/iu))) {
+        nameSearch = true;
+        terms.push(normalize(match[1]));
+      }
       else if ((match = token.match(/^t:([a-z]+)$/i))) {
         const type = normalize(match[1]);
         predicates.push((card) => card.type.includes(type));
@@ -157,7 +162,14 @@ export function createOracleCards(filePath) {
     }
     const matches = (await index()).cards
       .filter((card) => terms.every((term) => card.name.includes(term)) && predicates.every((predicate) => predicate(card)))
-      .sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
+      .sort((a, b) => {
+        if (nameSearch) {
+          const exactName = terms.join(' ');
+          const exactMatch = Number(a.name !== exactName) - Number(b.name !== exactName);
+          if (exactMatch) return exactMatch;
+        }
+        return a.rank - b.rank || a.name.localeCompare(b.name);
+      });
     return { cards: await readCards(matches.slice(0, 40)), total: matches.length };
   }
 
