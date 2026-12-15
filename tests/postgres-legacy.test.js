@@ -74,6 +74,7 @@ test('migrates a legacy schema without losing decks and supports community write
         env: {
           ...process.env,
           DATABASE_URL: connectionString,
+          REDIS_URL: '',
           PORT: String(port),
           PGOPTIONS: `-c search_path=${activeSchema},public`,
           VERCEL: ''
@@ -134,6 +135,29 @@ test('migrates a legacy schema without losing decks and supports community write
       method: 'PUT',
       ...json({ name: 'New deck', format: 'modern', entries: [{ card: { id: 'new-card', name: 'New Card' }, quantity: 1, zone: 'mainboard' }] })
     });
+    const sharedCard = { id: 'batch-card', name: 'Batch Card', color_identity: ['U', 'R'] };
+    await request('/api/decks/batch-deck', {
+      method: 'PUT',
+      ...json({ name: 'Batch deck', entries: [
+        { card: sharedCard, quantity: 1, zone: 'mainboard' },
+        { card: sharedCard, quantity: 2, zone: 'sideboard' },
+        { card: sharedCard, quantity: 3, zone: 'mainboard' }
+      ] })
+    });
+    const batchRows = await client.query(
+      "SELECT card_id, zone, quantity FROM deck_cards WHERE deck_id = 'batch-deck' ORDER BY zone"
+    );
+    assert.deepEqual(batchRows.rows, [
+      { card_id: 'batch-card', zone: 'mainboard', quantity: 3 },
+      { card_id: 'batch-card', zone: 'sideboard', quantity: 2 }
+    ]);
+    assert.deepEqual((await client.query("SELECT color_identity FROM cards WHERE scryfall_id = 'batch-card'")).rows[0].color_identity, ['U', 'R']);
+    const invalidBatch = await fetch(`${base}/api/decks/invalid-batch`, {
+      method: 'PUT',
+      ...json({ name: 'Invalid batch', entries: [{ card: { id: 'rollback-card', name: 'Rollback' }, zone: 'invalid' }] })
+    });
+    assert.equal(invalidBatch.status, 500);
+    assert.equal((await client.query("SELECT count(*)::int AS count FROM cards WHERE scryfall_id = 'rollback-card'")).rows[0].count, 0);
     const author = await createSession('Author');
     const reviewer = await createSession('Reviewer');
     assert.deepEqual(await request('/api/decks', { headers: { Cookie: `arcane_session=${author.token}` } }), []);

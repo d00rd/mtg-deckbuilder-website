@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { apiUrl } from './api';
-import { ManaCostBadges, getPrimaryCategory } from './cardUtils.jsx';
+import { ManaCostBadges, cardSourceLabel, getPrimaryCategory } from './cardUtils.jsx';
 import { getSnapshotState, getVersionChanges, getVersionGraph, versionMatchesDeck } from './versionUtils.js';
 import cardImageFallback from './assets/card-image-fallback.svg';
 import { Modal } from './Modal.jsx';
@@ -129,13 +129,6 @@ function RuleChecks({ checks = [] }) {
       })}
     </ul>
   );
-}
-
-function cardSourceLabel(source) {
-  if (source === 'oracle-file') return 'Local Oracle snapshot (may be outdated)';
-  if (source === 'scryfall-live') return 'Scryfall API (retrieved live)';
-  if (source === 'scryfall-cache') return 'Scryfall API cache';
-  return 'Source unknown';
 }
 
 // Helper to extract front/back image URIs safely from Scryfall card objects
@@ -1392,12 +1385,6 @@ export default function App() {
           { signal: controller.signal }
         );
         if (!res.ok) {
-          if (res.status === 404) {
-            setSearchResults([]);
-            setSearchSource('Scryfall API (0 results)');
-            setIsSearching(false);
-            return;
-          }
           if (res.status === 429) {
             setSearchResults([]);
             setSearchSource('Scryfall rate limit reached');
@@ -1410,13 +1397,7 @@ export default function App() {
         }
         const data = await res.json();
         setSearchResults((data.data || []).slice(0, 36));
-        const label = {
-          'scryfall-live': 'Scryfall live',
-          'server-cache': 'Scryfall cache',
-          'server-cache-stale': 'Scryfall cache (stale)',
-          'oracle-file': 'Local Oracle snapshot'
-        }[data.source] || 'Card source unknown';
-        setSearchSource(`${label} (${data.total_cards || 0} matches)`);
+        setSearchSource(`${cardSourceLabel(data.source, { short: true, stale: data.stale })} (${data.total_cards || 0} matches)`);
       } catch (err) {
         if (err.name === 'AbortError') return;
         setSearchResults([]);

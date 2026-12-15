@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import pg from 'pg';
 import { randomUUID } from 'crypto';
 import { initCommunitySchema, registerCommunityRoutes } from './community.js';
+import { createCardCache } from './card-cache.js';
 import { createScryfallClient } from './scryfall.js';
 import { createOracleCards, downloadOracleCards } from './oracle-cards.js';
 import { importDecklistFromUrl } from './deck-import.js';
@@ -473,6 +474,8 @@ async function readDecksFromPostgres(userId) {
   }));
 }
 
+const cardStorageId = (card) => String(card.id || card.scryfall_id || card.name);
+
 async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
   const normalized = normalizeDeck(deck);
   const client = await pool.connect();
@@ -480,26 +483,37 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
   try {
     await client.query('BEGIN');
 
-    // 1. Upsert all cards in this deck into the `cards` table cache
+    // Keep the last entry for each card, with stable lock ordering for concurrent saves.
+    const cardRows = new Map();
     for (const entry of normalized.entries) {
       if (!entry.card || !entry.card.name) continue;
-
-      const scryfallId = String(entry.card.id || entry.card.scryfall_id || entry.card.name);
-      const name = entry.card.name;
-      const manaCost = entry.card.mana_cost || null;
-      const cmc = typeof entry.card.cmc === 'number' ? entry.card.cmc : (parseFloat(entry.card.cmc) || 0);
-      const typeLine = entry.card.type_line || null;
-      const colorIdentity = Array.isArray(entry.card.color_identity) ? entry.card.color_identity : [];
-      const imageUris = entry.card.image_uris || (entry.card.card_faces?.[0]?.image_uris) || {};
-      const prices = entry.card.prices || {};
-      const legalities = entry.card.legalities || {};
-      const fullData = { ...entry.card, id: scryfallId };
-
+      const scryfallId = cardStorageId(entry.card);
+      cardRows.set(scryfallId, {
+        scryfall_id: scryfallId,
+        name: entry.card.name,
+        mana_cost: entry.card.mana_cost || null,
+        cmc: typeof entry.card.cmc === 'number' ? entry.card.cmc : (parseFloat(entry.card.cmc) || 0),
+        type_line: entry.card.type_line || null,
+        color_identity: Array.isArray(entry.card.color_identity) ? entry.card.color_identity : [],
+        image_uris: entry.card.image_uris || (entry.card.card_faces?.[0]?.image_uris) || {},
+        prices: entry.card.prices || {},
+        legalities: entry.card.legalities || {},
+        data: { ...entry.card, id: scryfallId }
+      });
+    }
+    if (cardRows.size) {
+      const rows = [...cardRows.values()].sort((a, b) => (a.scryfall_id < b.scryfall_id ? -1 : 1));
       await client.query(
         `INSERT INTO cards (
            scryfall_id, name, mana_cost, cmc, type_line, color_identity, image_uris, prices, legalities, data, updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10::jsonb, NOW())
+         SELECT r.scryfall_id, r.name, r.mana_cost, r.cmc, r.type_line,
+                ARRAY(SELECT jsonb_array_elements_text(r.color_identity)),
+                r.image_uris, r.prices, r.legalities, r.data, NOW()
+         FROM jsonb_to_recordset($1::jsonb) AS r(
+           scryfall_id text, name text, mana_cost text, cmc numeric, type_line text,
+           color_identity jsonb, image_uris jsonb, prices jsonb, legalities jsonb, data jsonb
+         )
          ON CONFLICT (scryfall_id) DO UPDATE SET
            name = EXCLUDED.name,
            mana_cost = EXCLUDED.mana_cost,
@@ -511,26 +525,13 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
            legalities = EXCLUDED.legalities,
            data = EXCLUDED.data,
            updated_at = NOW()`,
-        [
-          scryfallId,
-          name,
-          manaCost,
-          cmc,
-          typeLine,
-          colorIdentity,
-          JSON.stringify(imageUris),
-          JSON.stringify(prices),
-          JSON.stringify(legalities),
-          JSON.stringify(fullData)
-        ]
+        [JSON.stringify(rows)]
       );
     }
 
     // 2. Identify designated commander card if any
     const commanderEntry = normalized.entries.find((e) => e.zone === 'commander');
-    const commanderCardId = commanderEntry
-      ? String(commanderEntry.card.id || commanderEntry.card.scryfall_id || commanderEntry.card.name)
-      : null;
+    const commanderCardId = commanderEntry ? cardStorageId(commanderEntry.card) : null;
 
     // 3. Upsert deck metadata in `decks`
     const savedDeck = await client.query(
@@ -564,16 +565,22 @@ async function saveDeckToPostgres(deck, userId = DEMO_USER_ID) {
     // 4. Overwrite deck_cards entries for this deck
     await client.query('DELETE FROM deck_cards WHERE deck_id = $1', [normalized.id]);
 
+    const deckCardRows = new Map();
     for (const entry of normalized.entries) {
       if (!entry.card || !entry.card.name || entry.quantity < 1) continue;
-      const cardId = String(entry.card.id || entry.card.scryfall_id || entry.card.name);
-
+      const cardId = cardStorageId(entry.card);
+      const zone = entry.zone || 'mainboard';
+      deckCardRows.set(`${zone}\u0000${cardId}`, { cardId, zone, quantity: entry.quantity || 1 });
+    }
+    if (deckCardRows.size) {
+      const rows = [...deckCardRows.values()];
       await client.query(
         `INSERT INTO deck_cards (deck_id, card_id, zone, quantity)
-         VALUES ($1, $2, $3, $4)
+         SELECT $1, card_id, zone, quantity
+         FROM unnest($2::text[], $3::text[], $4::int[]) AS r(card_id, zone, quantity)
          ON CONFLICT (deck_id, card_id, zone) DO UPDATE SET
            quantity = EXCLUDED.quantity`,
-        [normalized.id, cardId, entry.zone || 'mainboard', entry.quantity || 1]
+        [normalized.id, rows.map((r) => r.cardId), rows.map((r) => r.zone), rows.map((r) => r.quantity)]
       );
     }
 
@@ -595,16 +602,18 @@ async function deleteDeckFromPostgres(deckId, userId) {
 }
 
 // ============================================================================
-// 5. IN-MEMORY SCRYFALL SEARCH CACHE (Speeds up queries & prevents 429s)
+// 5. SCRYFALL CLIENT + CARD CACHE (Redis when REDIS_URL is set; speeds up queries & prevents 429s)
 // ============================================================================
-const searchCache = new Map();
-const CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
+const cardCache = createCardCache({
+  url: process.env.REDIS_URL,
+  ttlSeconds: Number(process.env.CARD_CACHE_TTL_SECONDS)
+});
 const oracleFile = process.env.ORACLE_CARDS_FILE || path.join(__dirname, '..', 'oracle-cards-20261214100159.jsonl');
 let oracle = fs.existsSync(oracleFile) ? createOracleCards(oracleFile) : null;
 if (process.env.ORACLE_CARDS_FILE && !oracle) {
   console.warn(`Oracle card snapshot not found: ${oracleFile}`);
 }
-const scryfall = createScryfallClient({ oracle });
+const scryfall = createScryfallClient({ cache: cardCache, oracle });
 
 const BASIC_LANDS = new Set([
   'Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes',
@@ -853,7 +862,7 @@ app.get('/api/health', async (_req, res) => {
           ],
           savedDecksCount: deckCountRes.rows[0].count,
           cachedCardsCount: cardCountRes.rows[0].count,
-          cachedSearchQueries: searchCache.size,
+          cardCache: await cardCache.status(),
           uptimeSeconds: Math.floor(process.uptime()),
           timestamp: new Date().toISOString()
         });
@@ -879,91 +888,44 @@ app.get('/api/health', async (_req, res) => {
     service: 'ArcaneForge MTG Deckbuilder API',
     storageMode: 'JSON File Store (Pre-Neon)',
     savedDecksCount: decks.length,
-    cachedSearchQueries: searchCache.size,
+    cardCache: await cardCache.status(),
     uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString()
   });
 });
 
-// Scryfall Proxy + Read-Through In-Memory Cache
+// Card search; results come from Redis, live Scryfall, or the local snapshot (see backend/scryfall.js)
 app.get('/api/cards/search', async (req, res) => {
   const { q = 'f:commander', colors = '', type = '' } = req.query;
 
-  let scryfallQuery = q.trim() || 'f:commander';
+  let scryfallQuery = String(q).trim() || 'f:commander';
   if (colors) {
-    scryfallQuery += ` id<=${colors.replace(/,/g, '')}`;
+    scryfallQuery += ` id<=${String(colors).replace(/,/g, '')}`;
   }
   if (type && type !== 'all') {
     scryfallQuery += ` t:${type}`;
   }
 
-  const cacheKey = scryfallQuery.toLowerCase();
-  const cached = searchCache.get(cacheKey);
-
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-    return res.json({
-      source: 'server-cache',
-      query: scryfallQuery,
-      total_cards: cached.data.length,
-      data: cached.data.map((card) => ({ ...card, card_data_source: 'scryfall-cache' }))
-    });
-  }
-
   try {
-    const order = /\bname:/i.test(scryfallQuery) ? 'name' : 'edhrec';
-    const url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(scryfallQuery)}&order=${order}`;
-    const response = await scryfall.get(url);
-
-    if (!response.ok) {
-      if (response.status === 429 && oracle) {
-        const result = await oracle.search(scryfallQuery);
-        return res.json({
-          source: 'oracle-file',
-          query: scryfallQuery,
-          total_cards: result.total,
-          data: result.cards.map((card) => ({ ...card, card_data_source: 'oracle-file' })),
-          warning: 'Scryfall is rate-limited; local snapshot data may be out of date.'
-        });
-      }
-      if (response.status === 429 && cached) {
-        const retryAfter = response.headers.get('retry-after');
-        return res
-          .set(retryAfter ? { 'Retry-After': retryAfter } : {})
-          .json({
-            source: 'server-cache-stale',
-            query: scryfallQuery,
-            total_cards: cached.data.length,
-            data: cached.data.map((card) => ({ ...card, card_data_source: 'scryfall-cache' })),
-            warning: 'Scryfall is currently rate-limited; showing the last cached result.'
-          });
-      }
-      return res.status(response.status).json({
-        error: response.status === 429
-          ? 'Scryfall is temporarily rate-limited. Please wait and try again.'
-          : 'No cards matched your query on Scryfall.',
-        data: []
-      });
-    }
-
-    const payload = await response.json();
-    const cards = (payload.data || []).slice(0, 40);
-
-    searchCache.set(cacheKey, {
-      timestamp: Date.now(),
-      data: cards
-    });
-
+    const { cards, total, source, stale } = await scryfall.search(scryfallQuery);
+    const warning = source === 'oracle-file'
+      ? 'Scryfall is rate-limited; local snapshot data may be out of date.'
+      : stale ? 'Scryfall is currently rate-limited; showing the last cached result.' : undefined;
     res.json({
-      source: 'scryfall-live',
+      source,
       query: scryfallQuery,
-      total_cards: cards.length,
-      data: cards.map((card) => ({ ...card, card_data_source: 'scryfall-live' }))
+      total_cards: total,
+      data: cards.map((card) => ({ ...card, card_data_source: source })),
+      ...(stale ? { stale } : {}),
+      ...(warning ? { warning } : {})
     });
   } catch (error) {
     console.error('Card search failed:', error);
-    res.status(error.status === 429 ? 429 : 500).json({
-      error: error.status === 429 ? error.message : 'Failed to search card data',
-      ...(error.status === 429 ? {} : { details: error.message })
+    const upstream = error.status >= 400 && error.status < 600;
+    res.status(upstream ? error.status : 500).json({
+      error: upstream ? error.message : 'Failed to search card data',
+      data: [],
+      ...(upstream ? {} : { details: error.message })
     });
   }
 });
@@ -1244,10 +1206,6 @@ app.post('/api/decks/:id/recommendations', async (req, res) => {
   }
 });
 
-async function resolveScryfallCard(name) {
-  return scryfall.named(name);
-}
-
 // Server-owned deck mutations.
 app.patch('/api/decks/:id', async (req, res) => {
   try {
@@ -1430,8 +1388,16 @@ function parseArenaText(text) {
 
 async function resolveArenaText(text) {
   const entries = [];
-  for (const { name, quantity, zone, line } of parseArenaText(text)) {
-    const card = await resolveScryfallCard(name);
+  const parsed = parseArenaText(text);
+  // Look up each distinct name once, concurrently; the card cache and the client's request queue keep this cheap.
+  // Outcomes are inspected in line order below so the first bad line is still the one reported.
+  const lookups = new Map(await Promise.all([...new Set(parsed.map(({ name }) => name))].map(async (name) => [
+    name,
+    await scryfall.named(name).then((card) => ({ card }), (error) => ({ error }))
+  ])));
+  for (const { name, quantity, zone, line } of parsed) {
+    const { card, error: lookupError } = lookups.get(name);
+    if (lookupError) throw lookupError;
     if (!card) {
       const error = new Error(`Card not found on line ${line}: ${name}`);
       error.status = 400;
@@ -1446,7 +1412,7 @@ async function resolveArenaText(text) {
       }
       existing.quantity += quantity;
     }
-    else entries.push({ card, quantity, zone });
+    else entries.push({ card: { ...card }, quantity, zone });
   }
   return { entries };
 }
@@ -1489,7 +1455,7 @@ app.get('/api/cards/named', async (req, res) => {
   const name = String(req.query.name || '').trim();
   if (!name) return res.status(400).json({ error: 'Card name is required' });
   try {
-    const card = await resolveScryfallCard(name);
+    const card = await scryfall.named(name);
     if (!card) return res.status(404).json({ error: 'Card not found' });
     res.json(card);
   } catch (error) {

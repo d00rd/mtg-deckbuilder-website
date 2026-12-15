@@ -1,11 +1,24 @@
-const HEADERS = { 'User-Agent': 'ArcaneForge-SchoolProject/1.0', Accept: 'application/json' };
+import { createCardCache } from './card-cache.js';
 
-export function createScryfallClient({ request = fetch, intervalMs = 120, cacheMs = 30 * 60_000, oracle } = {}) {
+const HEADERS = { 'User-Agent': 'ArcaneForge-SchoolProject/1.0', Accept: 'application/json' };
+const SEARCH_LIMIT = 40;
+
+const normalize = (value) => value.trim().toLowerCase().replace(/\s+/g, ' ');
+const withSource = (card, source) => ({ ...card, card_data_source: source });
+
+function httpError(message, status) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+// Every lookup resolves in the same order: fresh cache, one throttled live request per key,
+// then (only when Scryfall rate-limits us) the stale cache entry and the local Oracle snapshot.
+export function createScryfallClient({ request = fetch, intervalMs = 120, cache = createCardCache(), oracle } = {}) {
   let queue = Promise.resolve();
   let nextRequestAt = 0;
   let rateLimitedUntil = 0;
-  const namedCards = new Map();
-  const pendingCards = new Map();
+  const inflight = new Map();
 
   function get(url) {
     const result = queue.then(async () => {
@@ -29,40 +42,64 @@ export function createScryfallClient({ request = fetch, intervalMs = 120, cacheM
     return result;
   }
 
-  async function named(name) {
-    const key = name.trim().toLowerCase();
-    const cached = namedCards.get(key);
-    if (cached && Date.now() - cached.timestamp < cacheMs) {
-      return { ...cached.card, card_data_source: 'scryfall-cache' };
-    }
-    if (pendingCards.has(key)) return pendingCards.get(key);
-
-    const lookup = (async () => {
-      const response = await get(`https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(name)}`);
-      if (response.status === 404) return null;
-      if (response.status === 429 && oracle) {
-        const card = await oracle.named(name);
-        if (card) return { ...card, card_data_source: 'oracle-file' };
-        const error = new Error(`Scryfall is rate-limited and "${name}" was not found exactly in the local snapshot.`);
-        error.status = 429;
-        throw error;
-      }
-      if (!response.ok) {
-        const error = new Error(`Scryfall card lookup failed (${response.status})`);
-        error.status = response.status;
-        throw error;
-      }
-      const card = await response.json();
-      namedCards.set(key, { card, timestamp: Date.now() });
-      return { ...card, card_data_source: 'scryfall-live' };
-    })();
-    pendingCards.set(key, lookup);
-    try {
-      return await lookup;
-    } finally {
-      pendingCards.delete(key);
-    }
+  // Concurrent identical lookups share one cache read and, on a miss, one Scryfall request.
+  function coalesce(key, produce) {
+    if (inflight.has(key)) return inflight.get(key);
+    const task = produce().finally(() => inflight.delete(key));
+    inflight.set(key, task);
+    return task;
   }
 
-  return { get, named, setOracle: (value) => { oracle = value; } };
+  function named(name) {
+    const key = `named:${normalize(name)}`;
+    return coalesce(key, async () => {
+      const hit = await cache.get(key);
+      if (hit && !hit.stale) return withSource(hit.value, 'scryfall-cache');
+
+      const response = await get(`https://api.scryfall.com/cards/named?fuzzy=${encodeURIComponent(name)}`);
+      if (response.status === 404) return null;
+      if (response.ok) {
+        const card = await response.json();
+        await cache.set(key, card);
+        return withSource(card, 'scryfall-live');
+      }
+      if (response.status === 429) {
+        if (hit) return withSource(hit.value, 'scryfall-cache');
+        const card = oracle && await oracle.named(name);
+        if (card) return withSource(card, 'oracle-file');
+        if (oracle) throw httpError(`Scryfall is rate-limited and "${name}" was not found exactly in the local snapshot.`, 429);
+      }
+      throw httpError(`Scryfall card lookup failed (${response.status})`, response.status);
+    });
+  }
+
+  function search(query) {
+    const key = `search:${normalize(query)}`;
+    return coalesce(key, async () => {
+      const hit = await cache.get(key);
+      if (hit && !hit.stale) return { ...hit.value, source: 'scryfall-cache' };
+
+      const order = /\bname:/i.test(query) ? 'name' : 'edhrec';
+      const response = await get(`https://api.scryfall.com/cards/search?q=${encodeURIComponent(query)}&order=${order}`);
+      // Scryfall answers 404 when nothing matches; that is a valid, cacheable empty result.
+      if (response.ok || response.status === 404) {
+        const payload = response.ok ? await response.json() : {};
+        const cards = (payload.data || []).slice(0, SEARCH_LIMIT);
+        const value = { cards, total: payload.total_cards ?? cards.length };
+        await cache.set(key, value);
+        return { ...value, source: 'scryfall-live' };
+      }
+      if (response.status === 429) {
+        if (hit) return { ...hit.value, source: 'scryfall-cache', stale: true };
+        if (oracle) {
+          const { cards, total } = await oracle.search(query);
+          return { cards, total, source: 'oracle-file' };
+        }
+        throw httpError('Scryfall is temporarily rate-limited. Please wait and try again.', 429);
+      }
+      throw httpError(`Scryfall card search failed (${response.status})`, response.status);
+    });
+  }
+
+  return { named, search, setOracle: (value) => { oracle = value; } };
 }

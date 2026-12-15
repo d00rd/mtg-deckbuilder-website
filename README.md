@@ -2,6 +2,8 @@
 
 ArcaneForge is a React/Vite Magic: The Gathering deckbuilder with Scryfall search, deck analytics, format validation, opening-hand simulation, MTG Arena decklist import/export, and cloud database persistence on Neon PostgreSQL.
 
+The production frontend runs on Vercel, the API runs on Render, and PostgreSQL runs on Neon. The Render API can use Render Key Value as a shared card cache.
+
 ## Storage Architecture (PostgreSQL on Neon)
 
 The application uses a serverless cloud PostgreSQL database hosted on **[Neon](https://neon.tech/)**, connected through Node.js using the `pg` driver:
@@ -17,13 +19,33 @@ Guests use the shared demo decks. Google-signed-in users start with an empty dec
 
 To import or export, open **New**, enter the new deck's name and format, and select **Import / Export**. Import creates a new deck without replacing the selected deck. Use `Commander`, `Deck` and `Sideboard` headings, followed by lines such as `1 Sol Ring` or `4 Lightning Bolt (M11) 146`; common card-type headings are also accepted. Card types and details are retrieved from Scryfall by name; set and collector numbers are accepted but do not select a specific printing. An invalid line or unknown card stops the import without saving a partial deck. Export copies the currently selected deck.
 
+### Card cache (Redis)
+
+Card searches and name lookups (including deck imports) go through one cache before Scryfall is contacted, making repeat lookups faster and reducing API requests. Set `REDIS_URL` to store the cache in Redis so API instances can share it; without it, the backend uses a bounded in-process cache (500 entries, per instance, lost on restart). Redis is optional: if it is unreachable, lookups continue against Scryfall and `/api/health` reports `"connected": false`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `REDIS_URL` | unset | Redis-compatible connection URL (`redis://` or `rediss://` for TLS). |
+| `CARD_CACHE_TTL_SECONDS` | `21600` (6 hours) | How long an entry is fresh. Entries may be retained for another 24 hours as a stale fallback during rate limiting, so prices in stale results can be more than 24 hours old. |
+
+#### Render setup
+
+1. In the [Render dashboard](https://dashboard.render.com/), select **New → Key Value**. Choose the same workspace and region as the API service, select the `allkeys-lru` eviction policy, and choose a plan after checking its limits and cost.
+2. Once the instance is available, open its **Connect** menu and copy its **internal URL**. The private URL works for Render services in the same workspace and region.
+3. In the Render API service's **Environment** settings, set `REDIS_URL` to that internal URL. Optionally set `CARD_CACHE_TTL_SECONDS` to `21600` (the default). Keep the URL secret; never put it in a `VITE_*` variable or commit it.
+4. Deploy the API changes and restart or redeploy the service after saving environment settings.
+5. In Vercel, set `VITE_API_URL` to the Render API origin, for example `https://your-api.onrender.com`, and redeploy the frontend. On Render, set `FRONTEND_URL` to the Vercel frontend origin for CORS. Keep `DATABASE_URL` pointing to Neon on Render.
+6. Visit `https://your-api.onrender.com/api/health` and check `cardCache` for `"backend": "redis"` and `"connected": true`. The Redis connection is lazy; if necessary, search for a card first and check again. A connection failure is logged and lookups continue without Redis.
+
+Search entries contain up to 40 full cards. Redis keys are prefixed with `arcaneforge:cards:v1:`. See the [Render Key Value documentation](https://render.com/docs/key-value) for connection and plan details.
+
 ### Scryfall rate-limit fallback
 
-When Scryfall returns HTTP 429, the backend can use a local Oracle card snapshot for card searches and deck imports. On normal server startup, if the default `oracle-cards-20261214100159.jsonl` file in the project root is missing, the backend downloads the latest Scryfall Oracle data in the background and decompresses it to that file. Set `ORACLE_CARDS_FILE` to an absolute path to use or download the snapshot elsewhere; its parent directory must exist and be writable. Existing snapshots are not updated automatically. Delete or replace one and restart the backend to refresh it. The download needs internet access and substantial disk space; failures are logged and do not prevent startup. On Vercel, automatic downloading is disabled and the optional snapshot must already be present. The first fallback reads and indexes the file, which can take time and memory.
+When Scryfall returns HTTP 429, the backend first serves an expired entry from the card cache for the same query or card name. If there is none, it can use a local Oracle card snapshot for card searches and deck imports. On Render API startup, if the default `oracle-cards-20261214100159.jsonl` file in the project root is missing, the backend downloads the latest Scryfall Oracle data in the background and decompresses it to that file. Set `ORACLE_CARDS_FILE` to an absolute path to use or download the snapshot elsewhere; its parent directory must exist and be writable. Existing snapshots are not updated automatically. Delete or replace one and restart the backend to refresh it. Render's default filesystem is ephemeral, so the snapshot may need to download again after a restart or deploy. The download needs internet access and substantial disk space; failures are logged and do not prevent startup. The first fallback reads and indexes the file, which can take time and memory.
 
-The card browser identifies live Scryfall, cached Scryfall, and local snapshot results. Imported cards retain their source, which is shown in the card inspector. Snapshot prices, legalities, and other data may be outdated, and even live or cached data can age after it is saved.
+The card browser identifies live Scryfall, cached Scryfall (marked as stale when the entry has expired), and local snapshot results. Snapshot results are never written to the card cache. Imported cards retain their source, which is shown in the card inspector. Snapshot prices, legalities, and other data may be outdated, and even live or cached data can age after it is saved.
 
-During rate limiting, imports match exact card or face names case-insensitively rather than Scryfall's fuzzy matching. If a name is missing or ambiguous in the snapshot, the import fails without saving a partial deck. Local search supports plain card-name terms, the app's color, type and USD/EUR price filters, and `f:commander`, not arbitrary Scryfall query syntax; results and ranking may differ from Scryfall. If the file is absent or a query is unsupported, the API reports the rate limit; an existing stale search cache can still be used when the file is absent. The backend pauses new Scryfall requests for the `Retry-After` duration, or 60 seconds when it is absent.
+During rate limiting, snapshot imports match exact card or face names case-insensitively rather than Scryfall's fuzzy matching. If a name is missing or ambiguous in the snapshot, the import fails without saving a partial deck. Local search supports plain card-name terms, the app's color, type and USD/EUR price filters, and `f:commander`, not arbitrary Scryfall query syntax; results and ranking may differ from Scryfall. If the file is absent or a query is unsupported, the API reports the rate limit; a stale cache entry is used whether or not the file exists. When a snapshot is configured, the backend pauses new Scryfall requests for the `Retry-After` duration, or 60 seconds when it is absent.
 
 In the card browser, set an optional minimum and/or maximum price and choose USD or EUR to filter paper-card searches. Cards without a price in the selected currency are excluded. Prices are estimates from the selected Scryfall printing or local snapshot and may be outdated.
 
@@ -93,7 +115,7 @@ That's it!
 
 ## 🔍 Verification & Health Check
 
-Visit `http://localhost:3001/api/health` in your browser. When connected to Neon, it returns:
+Visit `http://localhost:3001/api/health` locally or `https://your-api.onrender.com/api/health` on Render. When connected to Neon and Redis, it returns:
 
 ```json
 {
@@ -103,9 +125,12 @@ Visit `http://localhost:3001/api/health` in your browser. When connected to Neon
   "storageMode": "PostgreSQL (Neon Serverless Cloud)",
   "tables": ["users", "cards", "decks", "deck_cards", "published_decks", "published_deck_cards", "deck_ratings", "deck_comments", "community_sessions"],
   "savedDecksCount": 1,
-  "cachedCardsCount": 35
+  "cachedCardsCount": 35,
+  "cardCache": { "backend": "redis", "connected": true }
 }
 ```
+
+`cardCache.backend` is `memory` when `REDIS_URL` is not set.
 
 To run the PostgreSQL migration integration test against a disposable test database, set
 `PG_TEST_DATABASE_URL` and run `node --test tests/postgres-legacy.test.js`. The test

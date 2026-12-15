@@ -1,5 +1,18 @@
 import React from 'react';
 
+// Where a card's data came from; `card_data_source` on cards and `source` on search responses share these values.
+const CARD_SOURCES = {
+  'scryfall-live': { short: 'Scryfall live', long: 'Scryfall API (retrieved live)' },
+  'scryfall-cache': { short: 'Scryfall cache', long: 'Scryfall API cache' },
+  'oracle-file': { short: 'Local Oracle snapshot', long: 'Local Oracle snapshot (may be outdated)' }
+};
+
+export function cardSourceLabel(source, { short = false, stale = false } = {}) {
+  const label = CARD_SOURCES[source]?.[short ? 'short' : 'long'];
+  if (!label) return short ? 'Card source unknown' : 'Source unknown';
+  return stale ? `${label} (stale)` : label;
+}
+
 // Categorize a card into primary deckbuilding group
 export function getPrimaryCategory(typeLine = '') {
   const lower = typeLine.toLowerCase();

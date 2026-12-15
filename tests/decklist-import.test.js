@@ -8,6 +8,7 @@ test('imports and exports decklists with zones, card types and Arena notation', 
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'arcaneforge-import-'));
   process.env.DECK_DATA_DIR = directory;
   process.env.DATABASE_URL = '';
+  process.env.REDIS_URL = '';
   process.env.VERCEL = '1';
   process.env.ORACLE_CARDS_FILE = path.join(directory, 'oracle.jsonl');
   await fs.writeFile(process.env.ORACLE_CARDS_FILE, [
@@ -104,7 +105,7 @@ test('imports and exports decklists with zones, card types and Arena notation', 
     assert.equal(liveSearch.source, 'scryfall-live');
     assert.equal(liveSearch.data[0].card_data_source, 'scryfall-live');
     const cachedSearch = await (await request('/api/cards/search?q=bolt')).json();
-    assert.equal(cachedSearch.source, 'server-cache');
+    assert.equal(cachedSearch.source, 'scryfall-cache');
     assert.equal(cachedSearch.data[0].card_data_source, 'scryfall-cache');
     await request('/api/cards/search?q=game%3Apaper%20name%3ABolt');
     assert.equal(new URL(searchUrl).searchParams.get('order'), 'name');
